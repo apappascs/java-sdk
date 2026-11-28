@@ -33,6 +33,8 @@ server is built around that:
   code never sees a Reactor type.
 - **Stream only when needed.** A handler returns a single result (sent as `application/json`) or a streaming
   body that can send progress before the result (sent as an SSE stream).
+- **Skills.** The Skills extension (SEP-2640, beta) is a feature like the others: you list the skills of your
+  repository, a client verifies every file it reads against the manifest. See [Skills](#skills-extension).
 
 ### Modern or legacy?
 
@@ -294,6 +296,7 @@ provides one feature per primitive, each backed by a **repository** you implemen
 | `ToolsFeature` | `tools/list`, `tools/call` | `McpSyncToolRepository` | `McpAsyncToolRepository` |
 | `ResourcesFeature` | `resources/list`, `resources/templates/list`, `resources/read` | `McpSyncResourceRepository` | `McpAsyncResourceRepository` |
 | `PromptsFeature` | `prompts/list`, `prompts/get` | `McpSyncPromptRepository` | `McpAsyncPromptRepository` |
+| `SkillsFeature` (extension) | `skills/list`, `skills/get`, `resources/directory/read` (optional) | `McpSyncSkillRepository` | `McpAsyncSkillRepository` |
 
 Each request passes from the transport to the server, which hands it to the feature that serves its method.
 The feature calls your repository:
@@ -578,6 +581,125 @@ invalid-params error. A prompt or template without a completion handler complete
 filled in by the user arrive in `request.context()`. At most 100 values are sent; the rest are cut and
 `hasMore` is set.
 
+### Skills (extension)
+
+!!! warning "Beta extension (SEP-2640), may change in a minor release"
+    The Skills specification is in beta, and so is everything in this section: `SkillsFeature`, the skill
+    repositories, `SkillsPage` and the `Skill` types of `SkillsSchema`. They can change in a minor release of the SDK.
+
+Skills are the [Skills extension (SEP-2640)](https://modelcontextprotocol.io/extensions/skills/overview), declared as
+`io.modelcontextprotocol/skills`. A skill is a directory of files with a `SKILL.md` at its root; the server lists
+its skills in a manifest and serves the files with `resources/read`. `SkillsFeature` answers `skills/list` and
+`skills/get`, and `resources/directory/read` when the repository returns `true` from `supportsDirectoryRead()`.
+
+Each entry of the manifest is a `Skill`: the URI of its `SKILL.md`, its `frontmatter`, and `resources`, one
+`SkillResource` (URI, SHA-256 digest and size) for every file, `SKILL.md` included. A client verifies every file it
+reads against these, so compute them from the bytes that `resources/read` returns: `SkillResource.of(uri, bytes)` does,
+and one map from URI to bytes can feed both the manifest and the resource repository (text as `TextResourceContents`,
+binary as `BlobResourceContents` with the base64 of the same bytes). Skill files are served by the `ResourcesFeature`
+(`SkillsFeature` never claims `resources/read`), so a server with `SkillsFeature` must also register one, in any order;
+`build()` throws an `IllegalStateException` otherwise. Serve the `SKILL.md` as `text/markdown`, with the `name` and
+`description` of its frontmatter (*Resource Metadata* in the specification).
+
+=== "Sync"
+
+    ```java
+    // The one source of truth: URI -> bytes of every skill file
+    Map<String, byte[]> files = new LinkedHashMap<>();
+    String root = "skill://acme/billing/credit-note";
+    files.put(root + "/SKILL.md", skillMd.getBytes(StandardCharsets.UTF_8));   // ---\nname: credit-note\n...
+    files.put(root + "/templates/note.md", "Credit note for {{invoice}}".getBytes(StandardCharsets.UTF_8));
+
+    // The manifest entry; frontmatter must equal the YAML frontmatter of SKILL.md
+    Skill skill = Skill.builder(root + "/SKILL.md",
+            Map.of("name", "credit-note", "description", "Issue a credit note for an invoice."),
+            SkillResources.files(files.entrySet().stream()
+                .map(file -> SkillResource.of(file.getKey(), file.getValue()))
+                .toList()))
+        .build();
+
+    McpServer server = McpServer.builder()
+        .serverInfo(Implementation.builder("billing", "1.0.0").build())
+        // resources/read from the same map: a resource repository as in Resources that answers files.get(uri)
+        .feature(ResourcesFeature.ofSync(resources))
+        .feature(SkillsFeature.ofSync(new McpSyncSkillRepository() {
+
+            @Override
+            public SkillsPage list(McpRequestContext ctx, String cursor) {
+                return SkillsPage.of(List.of(skill));
+            }
+
+            @Override
+            public Skill find(McpRequestContext ctx, String uri) {
+                String key = SkillUris.uriKey(uri); // the URI is the string the client wrote
+                return key.equals(SkillUris.uriKey(skill.uri())) ? skill : null; // null if the URI is unknown
+            }
+
+        }))
+        .build();
+    ```
+
+=== "Async"
+
+    ```java
+    // files, skill and the resources repository are built as in the Sync tab (ofAsync, Mono results)
+    McpServer server = McpServer.builder()
+        .serverInfo(Implementation.builder("billing", "1.0.0").build())
+        .feature(ResourcesFeature.ofAsync(resources))
+        .feature(SkillsFeature.ofAsync(new McpAsyncSkillRepository() {
+
+            @Override
+            public Mono<SkillsPage> list(McpRequestContext ctx, String cursor) {
+                return Mono.just(SkillsPage.of(List.of(skill)));
+            }
+
+            @Override
+            public Mono<Skill> find(McpRequestContext ctx, String uri) {
+                String key = SkillUris.uriKey(uri); // the URI is the string the client wrote
+                return key.equals(SkillUris.uriKey(skill.uri())) ? Mono.just(skill) : Mono.empty();
+            }
+
+        }))
+        .build();
+    ```
+
+To serve `resources/directory/read`, return `true` from `supportsDirectoryRead()` and answer `readDirectory(ctx, uri,
+cursor)` with a `ResourcesPage` of the direct children (subdirectories with `mimeType: "inode/directory"`), `null` (an
+empty `Mono`) for a URI that is not a directory you serve. Answer for every directory of the namespaces you serve,
+however deep (*Reading Directories* in the specification), by deriving the children from the same map of files, as
+the [modern conformance
+server](https://github.com/modelcontextprotocol/java-sdk/tree/main/conformance-tests/server-servlet-modern) does.
+
+What the feature enforces:
+
+- **The rules of the extension**, through `Skill.violations()` (the builder throws an `IllegalArgumentException` naming
+  each violation): the name has 1-64 characters of `a-z`, `0-9` and hyphens and is the last segment of the URI (equal
+  in case, also when that segment is the authority, so `skill://Refunds/SKILL.md` does not match `name: refunds`), the
+  description has 1-1024 characters, the URI is a full resource URI of a `SKILL.md` in a skill directory with no `.`,
+  `..` or empty segment, `?`, `#`, backslash, `%2F`, `%5C` or `%00` (`skill://<name>/...` has a non-empty authority),
+  every file of the manifest is within that directory, `SKILL.md` is listed, each file once, with a lowercase `sha256:`
+  digest. These `SkillUris` rules are structural. Whether a URI is safe to map onto a file system is a host duty.
+- **The frontmatter is not checked against the file.** The listed `frontmatter` must equal the YAML frontmatter of
+  `SKILL.md` (*Frontmatter* in the specification), but the SDK has no YAML parser: derive it from the file in the
+  code that builds your repository, and quote values that YAML versions type differently
+  (`released: "2026-01-01"`).
+- **A violating skill does not break the listing**: `skills/list` leaves out each skill that breaks the rules, each
+  later skill of the page whose URI (by canonical key) is already in it, and a `null` entry, with one `WARN` each.
+  `skills/get` of an invalid skill is an internal error (`-32603`), as are directory children that are not direct
+  children, repeat a URI or have no name.
+- **The request URI is checked before your repository is asked.** A `skills/get` URI must pass `SkillUris.isSkillMdUri`
+  and a `resources/directory/read` URI `SkillUris.isSafeDirectoryUri` (no trailing slash); anything else is `-32602`
+  with the URI in `data`, like an unknown skill, and `find` or `readDirectory` is not called. What reaches the
+  repository is still the string the client wrote: compare it with `SkillUris.uriKey`, and if you serve a directory
+  tree, resolve it against a base directory and check the result stays inside.
+- `skills/list` and directory pages carry `ttlMs` and `cacheScope` ([Caching](#caching)); `skills/get` uses the
+  feature's defaults. `SkillResources.dynamic()` publishes no manifest, so clients cannot verify the files. The limits
+  of 512 files and 16 MiB per skill are not enforced; stay within them (*Limits* in the specification).
+- **Set `discoverCache` for a server with skills.** A client sends `server/discover` before its `skills/list`,
+  `skills/get` and `resources/directory/read` calls to check that the extension is advertised; with the default TTL of
+  0 it repeats that request for every call, and a non-zero `McpServer.builder().discoverCache(ttlMs, cacheScope)`
+  lets it reuse the answer and avoid the extra round trip ([Caching](#caching)).
+
 ### Sync and Async
 
 Sync and async repositories can be mixed in one server. A sync repository is adapted to the async API inside
@@ -852,7 +974,7 @@ hints: `ttlMs` and a `cacheScope` of `PUBLIC` or `PRIVATE`. By default the serve
 - Set defaults for a feature with its full factory, for example
   `PromptsFeature.ofSync(repository, jsonMapper, 60_000, CacheScope.PRIVATE)`.
 - Override them per page through the `ttlMs` and `cacheScope` fields of `ToolsPage`, `ResourcesPage`,
-  `ResourceTemplatesPage` or `PromptsPage`. Every page of one listing must use the same `cacheScope`.
+  `ResourceTemplatesPage`, `PromptsPage` or `SkillsPage`. Every page of one listing must use the same `cacheScope`.
 - Set hints for a resource read on the result itself, with `ReadResourceResult.builder(...).ttlMs(...)` and
   `.cacheScope(...)`. The feature defaults apply to list results only.
 - Set hints for `server/discover` with `McpServer.builder().discoverCache(ttlMs, cacheScope)`.
@@ -909,7 +1031,7 @@ class EchoFeature implements McpFeature {
 A feature that depends on the rest of the server can check it in `validate(ServerCapabilities)`. `build()` calls it
 once on every feature, after all of them have contributed their capabilities, so it sees the complete result
 whatever the registration order; throw an `IllegalStateException` that names the fix to reject the
-configuration, as a feature that needs the `resources` capability does:
+configuration. `SkillsFeature` uses it to require the `resources` capability:
 
 ```java
 @Override
@@ -978,4 +1100,5 @@ record TaskChanged(String taskId) implements ServerChange {
 For a larger working example, see the
 [modern conformance server](https://github.com/modelcontextprotocol/java-sdk/tree/main/conformance-tests/server-servlet-modern),
 which passes all required 2026-07-28 conformance scenarios. It covers the Servlet transport, tools, resources,
-prompts, completions, streaming, required capabilities, multi round-trip requests and change notifications.
+prompts, completions, streaming, required capabilities, multi round-trip requests, change notifications and
+the Skills extension.

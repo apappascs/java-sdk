@@ -1,8 +1,14 @@
 package io.modelcontextprotocol.conformance.server.modern;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiFunction;
 import java.util.regex.Matcher;
@@ -13,6 +19,7 @@ import io.modelcontextprotocol.json.McpJsonDefaults;
 import io.modelcontextprotocol.json.McpJsonMapper;
 import io.modelcontextprotocol.modern.McpSchema.AudioContent;
 import io.modelcontextprotocol.modern.McpSchema.BlobResourceContents;
+import io.modelcontextprotocol.modern.McpSchema.CacheScope;
 import io.modelcontextprotocol.modern.McpSchema.CallToolOutcome;
 import io.modelcontextprotocol.modern.McpSchema.CallToolRequest;
 import io.modelcontextprotocol.modern.McpSchema.CallToolResult;
@@ -33,13 +40,14 @@ import io.modelcontextprotocol.modern.McpSchema.PromptArgument;
 import io.modelcontextprotocol.modern.McpSchema.PromptMessage;
 import io.modelcontextprotocol.modern.McpSchema.ReadResourceResult;
 import io.modelcontextprotocol.modern.McpSchema.Resource;
-import io.modelcontextprotocol.modern.McpSchema.Result;
 import io.modelcontextprotocol.modern.McpSchema.ResourceTemplate;
+import io.modelcontextprotocol.modern.McpSchema.Result;
 import io.modelcontextprotocol.modern.McpSchema.Role;
 import io.modelcontextprotocol.modern.McpSchema.SamplingMessage;
 import io.modelcontextprotocol.modern.McpSchema.TextContent;
 import io.modelcontextprotocol.modern.McpSchema.TextResourceContents;
 import io.modelcontextprotocol.modern.McpSchema.Tool;
+import io.modelcontextprotocol.modern.SkillUris;
 import io.modelcontextprotocol.modern.SkillsSchema.Skill;
 import io.modelcontextprotocol.modern.SkillsSchema.SkillResource;
 import io.modelcontextprotocol.modern.SkillsSchema.SkillResources;
@@ -142,12 +150,16 @@ public class ModernConformanceServlet {
 		logger.info("Starting MCP Conformance Tests - Modern Servlet Server");
 
 		McpChangeFeed changes = new McpChangeFeed();
+		ConformanceSkillFiles skillFiles = new ConformanceSkillFiles();
 		McpServer mcpServer = McpServer.builder()
 			.serverInfo(Implementation.builder("mcp-modern-conformance-server", "1.0.0").build())
+			// A server/discover TTL: without one a client asks again before every skills
+			// call
+			.discoverCache(60_000, CacheScope.PUBLIC)
 			.feature(ToolsFeature.ofSync(new ConformanceTools(changes)))
-			.feature(ResourcesFeature.ofSync(new ConformanceResources()))
+			.feature(ResourcesFeature.ofSync(new ConformanceResources(skillFiles)))
+			.feature(SkillsFeature.ofSync(new ConformanceSkills(skillFiles)))
 			.feature(PromptsFeature.ofSync(new ConformancePrompts()))
-			.feature(SkillsFeature.ofSync(new ConformanceSkills()))
 			.subscriptions(changes)
 			.build();
 
@@ -544,15 +556,19 @@ public class ModernConformanceServlet {
 				Resource.builder("test://watched-resource", "Watched Resource")
 					.description("A resource that can be subscribed to for updates")
 					.mimeType("text/plain")
-					.build(),
-				Resource.builder(ConformanceSkills.SKILL_MD, ConformanceSkills.NAME)
-					.description(ConformanceSkills.DESCRIPTION)
-					.mimeType("text/markdown")
 					.build());
+
+		private final ConformanceSkillFiles skillFiles;
+
+		ConformanceResources(ConformanceSkillFiles skillFiles) {
+			this.skillFiles = skillFiles;
+		}
 
 		@Override
 		public ResourcesPage list(McpRequestContext ctx, String cursor) {
-			return ResourcesPage.of(RESOURCES);
+			List<Resource> all = new ArrayList<>(RESOURCES);
+			all.addAll(this.skillFiles.manifestResources());
+			return ResourcesPage.of(all);
 		}
 
 		private static final McpSyncResourceTemplate TEMPLATE = McpSyncResourceTemplate
@@ -574,17 +590,12 @@ public class ModernConformanceServlet {
 
 		@Override
 		public McpSyncResource find(McpRequestContext ctx, String uri) {
-			ReadResourceResult result = read(uri);
+			ReadResourceResult skillFile = this.skillFiles.read(uri);
+			ReadResourceResult result = skillFile != null ? skillFile : read(uri);
 			return result != null ? McpSyncResource.of((c, request) -> McpSyncResponse.result(result)) : null;
 		}
 
 		private static ReadResourceResult read(String uri) {
-			String skillFile = ConformanceSkills.FILES.get(uri);
-			if (skillFile != null) {
-				return ReadResourceResult
-					.builder(List.of(TextResourceContents.builder(uri, skillFile).mimeType("text/markdown").build()))
-					.build();
-			}
 			return switch (uri) {
 				case "test://static-text" -> textResource(uri, "This is the content of the static text resource.");
 				case "test://watched-resource" -> textResource(uri, "This is a watched resource content.");
@@ -625,39 +636,188 @@ public class ModernConformanceServlet {
 
 	}
 
-	/** One SEP-2640 skill, whose files {@link ConformanceResources} serves. */
+	/**
+	 * The skill files of the fixture, in one map of uri to bytes. The manifest
+	 * ({@code skills/list}), {@code resources/list}, {@code resources/read} and
+	 * {@code resources/directory/read} are all derived from it, so they cannot disagree.
+	 */
+	private static final class ConformanceSkillFiles {
+
+		private static final String ROOT = "skill://conformance/";
+
+		private static final String DIRECTORY_MIME = "inode/directory";
+
+		// The URIs written here are their own canonical keys (lower-case ASCII names)
+		private final Map<String, byte[]> files = new LinkedHashMap<>();
+
+		private final Map<String, Map<String, Object>> frontmatters = new LinkedHashMap<>();
+
+		ConformanceSkillFiles() {
+			skill("code-review", "Reviews a change for correctness, tests and style.",
+					Map.of("license", "Apache-2.0", "metadata", Map.of("author", "mcp-conformance")),
+					"# Code review\n\nRead `references/checklist.md`, then run `scripts/lint.sh`.\n");
+			file("code-review", "references/checklist.md", "- Does it build?\n- Are there tests?\n");
+			file("code-review", "references/deep/notes.md", "Nested notes under a subdirectory of a subdirectory.\n");
+			file("code-review", "scripts/lint.sh", "#!/bin/sh\necho lint\n");
+			file("code-review", "assets/pixel.png", Base64.getDecoder().decode(RED_PIXEL_PNG));
+			skill("release-notes", "Schreibt Release Notes: \u00fcbersichtlich, knapp, ohne Marketing \u2713.",
+					Map.of(),
+					"# Release notes\n\nGruppiere nach Feature, Fix und Breaking Change. Gr\u00fc\u00dfe \u2603\n");
+		}
+
+		private void skill(String name, String description, Map<String, Object> extra, String body) {
+			Map<String, Object> frontmatter = new LinkedHashMap<>();
+			frontmatter.put("name", name);
+			frontmatter.put("description", description);
+			frontmatter.putAll(extra);
+			this.frontmatters.put(name, frontmatter);
+			// JSON is valid YAML, so every value is written as JSON: the file's
+			// frontmatter and the map served in the manifest are the same content by
+			// construction.
+			StringBuilder text = new StringBuilder("---\n");
+			frontmatter.forEach((key, value) -> text.append(key).append(": ").append(json(value)).append('\n'));
+			text.append("---\n\n").append(body);
+			file(name, "SKILL.md", text.toString());
+		}
+
+		private void file(String skill, String path, String text) {
+			file(skill, path, text.getBytes(StandardCharsets.UTF_8));
+		}
+
+		private void file(String skill, String path, byte[] content) {
+			this.files.put(ROOT + skill + "/" + path, content);
+		}
+
+		private static String json(Object value) {
+			try {
+				return JSON.writeValueAsString(value);
+			}
+			catch (IOException e) {
+				throw new IllegalStateException(e);
+			}
+		}
+
+		/**
+		 * The skills of the manifest: each lists every file below its root, with digest
+		 * and size.
+		 */
+		List<Skill> skills() {
+			List<Skill> skills = new ArrayList<>();
+			this.frontmatters.forEach((name, frontmatter) -> {
+				String root = ROOT + name;
+				List<SkillResource> resources = new ArrayList<>();
+				// SKILL.md is the first file of every skill
+				this.files.forEach((uri, content) -> {
+					if (uri.startsWith(root + "/")) {
+						resources.add(SkillResource.of(uri, content));
+					}
+				});
+				skills.add(Skill.builder(root + "/SKILL.md", frontmatter, SkillResources.files(resources)).build());
+			});
+			return skills;
+		}
+
+		/** The {@code SKILL.md} of every skill as a listed resource. */
+		List<Resource> manifestResources() {
+			List<Resource> resources = new ArrayList<>();
+			this.frontmatters.forEach((name, frontmatter) -> {
+				String uri = ROOT + name + "/SKILL.md";
+				resources.add(Resource.builder(uri, name)
+					.description((String) frontmatter.get("description"))
+					.mimeType("text/markdown")
+					.size((long) this.files.get(uri).length)
+					.build());
+			});
+			return resources;
+		}
+
+		/** The content of a skill file, or null if the uri is not one. */
+		ReadResourceResult read(String uri) {
+			// The URI is the client's, in any spelling; the files are keyed by canonical
+			// key
+			String key = SkillUris.uriKey(uri);
+			byte[] content = this.files.get(key);
+			if (content == null) {
+				return null;
+			}
+			String mimeType = mimeType(key);
+			return ReadResourceResult.builder(List.of(mimeType.startsWith("image/")
+					? BlobResourceContents.builder(uri, Base64.getEncoder().encodeToString(content))
+						.mimeType(mimeType)
+						.build()
+					: TextResourceContents.builder(uri, new String(content, StandardCharsets.UTF_8))
+						.mimeType(mimeType)
+						.build()))
+				.build();
+		}
+
+		/**
+		 * The direct children of a directory at or below a skill root, subdirectories
+		 * marked {@code inode/directory}; null if the uri is not such a directory (for
+		 * instance a file).
+		 */
+		List<Resource> children(String directory) {
+			String key = SkillUris.uriKey(directory);
+			String dir = key.endsWith("/") ? key.substring(0, key.length() - 1) : key;
+			if (this.frontmatters.keySet()
+				.stream()
+				.noneMatch(name -> (ROOT + name).equals(dir) || dir.startsWith(ROOT + name + "/"))) {
+				return null;
+			}
+			Set<String> seen = new LinkedHashSet<>();
+			List<Resource> children = new ArrayList<>();
+			for (Map.Entry<String, byte[]> file : this.files.entrySet()) {
+				if (!file.getKey().startsWith(dir + "/")) {
+					continue;
+				}
+				String rest = file.getKey().substring(dir.length() + 1);
+				int slash = rest.indexOf('/');
+				String childName = slash < 0 ? rest : rest.substring(0, slash);
+				if (!seen.add(childName)) {
+					continue;
+				}
+				String uri = dir + "/" + childName;
+				children.add(slash < 0 ? Resource.builder(uri, childName)
+					.mimeType(mimeType(uri))
+					.size((long) file.getValue().length)
+					.build() : Resource.builder(uri, childName).mimeType(DIRECTORY_MIME).build());
+			}
+			return children.isEmpty() ? null : children;
+		}
+
+		private static String mimeType(String uri) {
+			if (uri.endsWith(".md")) {
+				return "text/markdown";
+			}
+			if (uri.endsWith(".png")) {
+				return "image/png";
+			}
+			return "text/plain";
+		}
+
+	}
+
 	private static final class ConformanceSkills implements McpSyncSkillRepository {
 
-		static final String NAME = "conformance-skill";
+		private final ConformanceSkillFiles skillFiles;
 
-		static final String DESCRIPTION = "A sample skill for testing the Skills extension";
-
-		static final String SKILL_MD = "skill://" + NAME + "/SKILL.md";
-
-		static final Map<String, String> FILES = Map.of(SKILL_MD, """
-				---
-				name: conformance-skill
-				description: A sample skill for testing the Skills extension
-				---
-
-				# Conformance skill
-
-				Follow [the guide](references/GUIDE.md).
-				""", "skill://" + NAME + "/references/GUIDE.md", "# Guide\n\nThis is a supporting file.\n");
-
-		private static final Skill SKILL = Skill
-			.builder(SKILL_MD, Map.of("name", NAME, "description", DESCRIPTION), SkillResources
-				.of(FILES.entrySet().stream().map(file -> SkillResource.of(file.getKey(), file.getValue())).toList()))
-			.build();
+		ConformanceSkills(ConformanceSkillFiles skillFiles) {
+			this.skillFiles = skillFiles;
+		}
 
 		@Override
 		public SkillsPage list(McpRequestContext ctx, String cursor) {
-			return SkillsPage.of(List.of(SKILL));
+			return SkillsPage.of(this.skillFiles.skills());
 		}
 
 		@Override
 		public Skill find(McpRequestContext ctx, String uri) {
-			return SKILL_MD.equals(uri) ? SKILL : null;
+			String key = SkillUris.uriKey(uri);
+			return this.skillFiles.skills()
+				.stream()
+				.filter(skill -> SkillUris.uriKey(skill.uri()).equals(key))
+				.findFirst()
+				.orElse(null);
 		}
 
 		@Override
@@ -667,19 +827,8 @@ public class ModernConformanceServlet {
 
 		@Override
 		public ResourcesPage readDirectory(McpRequestContext ctx, String uri, String cursor) {
-			String root = "skill://" + NAME;
-			if (uri.equals(root)) {
-				return ResourcesPage.of(List.of(skillFile(SKILL_MD),
-						Resource.builder(root + "/references", "references").mimeType("inode/directory").build()));
-			}
-			if (uri.equals(root + "/references")) {
-				return ResourcesPage.of(List.of(skillFile(root + "/references/GUIDE.md")));
-			}
-			return null;
-		}
-
-		private static Resource skillFile(String uri) {
-			return Resource.builder(uri, uri.substring(uri.lastIndexOf('/') + 1)).mimeType("text/markdown").build();
+			List<Resource> children = this.skillFiles.children(uri);
+			return children != null ? ResourcesPage.of(children) : null;
 		}
 
 	}

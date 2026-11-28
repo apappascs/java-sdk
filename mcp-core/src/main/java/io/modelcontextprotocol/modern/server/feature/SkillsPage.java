@@ -9,12 +9,18 @@ import java.util.List;
 import io.modelcontextprotocol.modern.McpSchema.CacheScope;
 import io.modelcontextprotocol.modern.SkillsSchema.Skill;
 import io.modelcontextprotocol.util.Assert;
+import org.jspecify.annotations.Nullable;
 
 /**
- * A page of {@code skills/list}. {@code ttlMs}/{@code cacheScope} are optional; when
- * absent, {@code SkillsFeature} substitutes the server's cache defaults.
+ * A page of {@code skills/list}. See {@link ToolsPage} for the caching-hint convention.
+ * <p>
+ * Beta extension (SEP-2640), may change in a minor release.
+ *
+ * @author Tarun Agarwal
+ * @author Alexandros Pappas
  */
-public record SkillsPage(List<Skill> skills, String nextCursor, Long ttlMs, CacheScope cacheScope) {
+public record SkillsPage(List<Skill> skills, @Nullable String nextCursor, @Nullable Long ttlMs,
+		@Nullable CacheScope cacheScope) {
 
 	public SkillsPage {
 		Assert.notNull(skills, "skills must not be null");

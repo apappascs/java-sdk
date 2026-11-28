@@ -4,9 +4,6 @@
 
 package io.modelcontextprotocol.modern;
 
-import java.net.URI;
-import java.net.URISyntaxException;
-import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -16,7 +13,6 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -30,26 +26,50 @@ import io.modelcontextprotocol.modern.McpSchema.CacheableResult;
 import io.modelcontextprotocol.modern.McpSchema.Resource;
 import io.modelcontextprotocol.modern.McpSchema.ResultType;
 import io.modelcontextprotocol.util.Assert;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Wire types for the Skills extension ({@value #EXTENSION_ID}, SEP-2640): serving Agent
- * Skills as MCP resources, enumerated by {@code skills/list}, described by
- * {@code skills/get} and, optionally, browsed by {@code resources/directory/read}. Skill
- * files themselves are read with the ordinary {@code resources/read}.
+ * Wire types of the Skills extension (SEP-2640, {@value #EXTENSION_ID}) for the MCP
+ * {@code 2026-07-28} revision: the {@code skills/list}, {@code skills/get} and
+ * {@code resources/directory/read} methods and the {@link Skill} entry they return.
  * <p>
- * Entries validate the SEP-2640 rules when constructed or deserialized, so a
- * nonconforming {@link Skill} cannot exist.
+ * The extension serves skill files through {@code resources/read}; no skill-specific read
+ * method exists. The skill format itself (name rules, frontmatter) is that of the Agent
+ * Skills specification.
+ * <p>
+ * Records follow the wire rules of {@link McpSchema}: a lenient parser that substitutes a
+ * default and logs a warning for a missing spec-required field, so a peer's mistake does
+ * not fail a whole response. The SEP-2640 rules are checked separately, by
+ * {@link Skill#violations()} and the strict {@link Skill#builder}, so that one malformed
+ * skill does not fail the {@code skills/list} it is part of. The URI rules behind them,
+ * and the canonical key that compares two URIs, are those of {@link SkillUris}.
+ * <p>
+ * Beta extension (SEP-2640), may change in a minor release.
  *
- * @see <a href=
- * "https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2640">SEP-2640</a>
+ * @author Tarun Agarwal
+ * @author Alexandros Pappas
  */
 public final class SkillsSchema {
 
 	private static final Logger logger = LoggerFactory.getLogger(SkillsSchema.class);
 
+	private SkillsSchema() {
+	}
+
+	// ---------------------------
+	// Protocol constants
+	// ---------------------------
+
+	/** The identifier of the extension, the key under {@code capabilities.extensions}. */
 	public static final String EXTENSION_ID = "io.modelcontextprotocol/skills";
+
+	/**
+	 * The extension setting a server sets to {@code true} when it implements
+	 * {@link #METHOD_RESOURCES_DIRECTORY_READ}.
+	 */
+	public static final String DIRECTORY_READ = "directoryRead";
 
 	public static final String METHOD_SKILLS_LIST = "skills/list";
 
@@ -61,122 +81,38 @@ public final class SkillsSchema {
 	public static final String DIRECTORY_MIME_TYPE = "inode/directory";
 
 	/**
-	 * Resources per skill, {@code SKILL.md} included, that every host must accept.
-	 * Servers should not exceed it, but larger skills are not rejected.
+	 * The file every skill has at its root; the URI of a skill is the URI of this file.
 	 */
-	public static final int MAX_RESOURCES_PER_SKILL = 512;
+	public static final String SKILL_FILE_NAME = "SKILL.md";
 
-	/**
-	 * Total bytes per skill, summed over its resources, that every host must accept.
-	 * Servers should not exceed it, but larger skills are not rejected.
-	 */
-	public static final long MAX_TOTAL_SIZE_PER_SKILL = 16L * 1024 * 1024;
+	private static final String DYNAMIC_MARKER = "dynamic";
 
-	private static final String SKILL_MD = "/SKILL.md";
-
-	private static final Pattern NAME = Pattern.compile("[a-z0-9]+(?:-[a-z0-9]+)*");
+	private static final String INVALID_PROBLEM = "expected an array of {uri, digest, size} objects or \""
+			+ DYNAMIC_MARKER + "\"";
 
 	private static final Pattern DIGEST = Pattern.compile("sha256:[0-9a-f]{64}");
 
-	private SkillsSchema() {
-	}
+	// The Agent Skills specification: lowercase alphanumerics (a-z, 0-9) and hyphens,
+	// with no leading, trailing or consecutive hyphen. ASCII only, as the name is also
+	// the last segment of the skill's URI.
+	private static final Pattern NAME = Pattern.compile("[a-z0-9]+(?:-[a-z0-9]+)*");
+
+	private static final int MAX_NAME_LENGTH = 64;
+
+	private static final int MAX_DESCRIPTION_LENGTH = 1024;
+
+	// ---------------------------
+	// Skill entries
+	// ---------------------------
 
 	/**
-	 * The skill name a {@code SKILL.md} URI encodes: its final path segment, or the
-	 * authority for {@code skill://<name>/SKILL.md}.
-	 * @throws IllegalArgumentException if {@code uri} is not an absolute, hierarchical
-	 * URI ending in {@code /SKILL.md}
+	 * A file of a skill, with the digest and size of its content.
+	 *
+	 * @param uri the URI of the file, readable with {@code resources/read}
+	 * @param digest {@code sha256:} followed by 64 lowercase hexadecimal characters: the
+	 * SHA-256 of the raw bytes of the file
+	 * @param size the length in bytes of the raw content that {@code digest} covers
 	 */
-	public static String skillName(String uri) {
-		URI parsed = parse(uri);
-		String path = parsed.getRawPath();
-		if (path == null || !path.endsWith(SKILL_MD)) {
-			throw new IllegalArgumentException("Skill URI must end in /SKILL.md: " + uri);
-		}
-		String directory = path.substring(0, path.length() - SKILL_MD.length());
-		String name = directory.isEmpty() ? parsed.getRawAuthority()
-				: directory.substring(directory.lastIndexOf('/') + 1);
-		if (name == null || name.isEmpty()) {
-			throw new IllegalArgumentException("Skill URI has no skill name: " + uri);
-		}
-		return name;
-	}
-
-	private static URI parse(String uri) {
-		Assert.notNull(uri, "uri must not be null");
-		URI parsed;
-		try {
-			parsed = new URI(uri);
-		}
-		catch (URISyntaxException ex) {
-			throw new IllegalArgumentException("Invalid URI: " + uri, ex);
-		}
-		if (!parsed.isAbsolute() || parsed.isOpaque() || parsed.getRawQuery() != null
-				|| parsed.getRawFragment() != null) {
-			throw new IllegalArgumentException(
-					"URI must be absolute and hierarchical, without query or fragment: " + uri);
-		}
-		return parsed;
-	}
-
-	private static void requireWithinSkill(URI skill, URI resource, String resourceUri) {
-		if (!skill.getScheme().equals(resource.getScheme())
-				|| !Objects.equals(skill.getRawAuthority(), resource.getRawAuthority())) {
-			throw new IllegalArgumentException("Resource " + resourceUri + " is outside skill " + skill);
-		}
-		String skillPath = skill.getRawPath();
-		String root = skillPath.substring(0, skillPath.length() - SKILL_MD.length()) + "/";
-		String path = resource.getRawPath();
-		if (path == null || path.endsWith("/") || !path.startsWith(root)) {
-			throw new IllegalArgumentException("Resource " + resourceUri + " is outside skill " + skill);
-		}
-		for (String segment : path.split("/")) {
-			if (segment.equals(".") || segment.equals("..")) {
-				throw new IllegalArgumentException("Resource " + resourceUri + " contains a traversal segment");
-			}
-		}
-	}
-
-	/**
-	 * Checks a {@code resources/directory/read} URI: absolute, without query, fragment or
-	 * trailing slash.
-	 * @throws IllegalArgumentException if it is not
-	 */
-	public static void checkDirectoryUri(String uri) {
-		Assert.notNull(uri, "uri must not be null");
-		if (uri.endsWith("/")) {
-			throw new IllegalArgumentException("Directory URI must not have a trailing slash: " + uri);
-		}
-		parse(uri);
-	}
-
-	/**
-	 * Checks that each resource is a direct child of the directory {@code uri}, listed
-	 * once. It cannot tell whether the listing is complete.
-	 * @throws IllegalArgumentException if one is not
-	 */
-	public static void checkDirectoryChildren(String uri, List<Resource> children) {
-		checkDirectoryUri(uri);
-		URI directory = parse(uri);
-		String path = directory.getRawPath() == null ? "" : directory.getRawPath();
-		String prefix = path.isEmpty() ? "/" : path + "/";
-		Set<String> seen = new HashSet<>();
-		for (Resource child : children) {
-			URI parsed = parse(child.uri());
-			String childPath = parsed.getRawPath() == null ? "" : parsed.getRawPath();
-			String relative = childPath.startsWith(prefix) ? childPath.substring(prefix.length()) : "";
-			if (!directory.getScheme().equals(parsed.getScheme())
-					|| !Objects.equals(directory.getRawAuthority(), parsed.getRawAuthority()) || relative.isEmpty()
-					|| relative.contains("/") || relative.equals(".") || relative.equals("..")) {
-				throw new IllegalArgumentException(child.uri() + " is not a direct child of directory " + uri);
-			}
-			if (!seen.add(child.uri())) {
-				throw new IllegalArgumentException("Directory " + uri + " lists " + child.uri() + " twice");
-			}
-		}
-	}
-
-	/** One file of a skill: its URI, SHA-256 digest and size in bytes. */
 	@JsonInclude(JsonInclude.Include.NON_ABSENT)
 	@JsonIgnoreProperties(ignoreUnknown = true)
 	public record SkillResource( // @formatter:off
@@ -188,25 +124,47 @@ public final class SkillsSchema {
 			Assert.notNull(uri, "uri must not be null");
 			Assert.notNull(digest, "digest must not be null");
 			Assert.notNull(size, "size must not be null");
-			Assert.isTrue(DIGEST.matcher(digest).matches(),
-					"digest must be sha256: followed by 64 lowercase hex characters: " + digest);
-			Assert.isTrue(size >= 0, "size must not be negative");
 		}
 
-		/** Computes the digest and size of {@code content}. */
+		@JsonCreator
+		static SkillResource fromJson(@JsonProperty("uri") String uri, @JsonProperty("digest") String digest,
+				@JsonProperty("size") Long size) {
+			if (uri == null || digest == null || size == null) {
+				List<String> missing = new ArrayList<>();
+				if (uri == null) {
+					missing.add("uri -> ''");
+					uri = "";
+				}
+				if (digest == null) {
+					missing.add("digest -> ''");
+					digest = "";
+				}
+				if (size == null) {
+					missing.add("size -> 0");
+					size = 0L;
+				}
+				logger.warn("SkillResource: missing required fields during deserialization: {}",
+						String.join(", ", missing));
+			}
+			return new SkillResource(uri, digest, size);
+		}
+
+		/**
+		 * The entry for the file at {@code uri} whose raw bytes are {@code content}, with
+		 * its digest and size computed from them.
+		 */
 		public static SkillResource of(String uri, byte[] content) {
+			Assert.hasText(uri, "uri must not be empty");
 			Assert.notNull(content, "content must not be null");
 			return new SkillResource(uri, digest(content), (long) content.length);
 		}
 
-		/** Computes the digest and size of {@code content} encoded as UTF-8. */
-		public static SkillResource of(String uri, String content) {
-			Assert.notNull(content, "content must not be null");
-			return of(uri, content.getBytes(StandardCharsets.UTF_8));
-		}
-
-		/** {@code sha256:} followed by the lowercase hex SHA-256 of {@code content}. */
+		/**
+		 * {@code sha256:} followed by the lowercase hexadecimal SHA-256 of
+		 * {@code content}.
+		 */
 		public static String digest(byte[] content) {
+			Assert.notNull(content, "content must not be null");
 			try {
 				return "sha256:" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));
 			}
@@ -218,86 +176,163 @@ public final class SkillsSchema {
 	}
 
 	/**
-	 * A skill's {@code resources}: the complete list of its files, or the
-	 * {@code "dynamic"} marker for content that has no stable digests.
+	 * The {@code resources} of a skill: either {@link Files}, the complete list of the
+	 * files of the skill, or {@link Dynamic}, for a skill whose content is generated such
+	 * that no stable digests can be published. Written as a JSON array or the string
+	 * {@code "dynamic"}. Anything else read from the wire is {@link Invalid}.
 	 */
-	public static final class SkillResources {
+	public sealed interface SkillResources
+			permits SkillResources.Files, SkillResources.Dynamic, SkillResources.Invalid {
 
-		private static final String DYNAMIC_MARKER = "dynamic";
-
-		private static final SkillResources DYNAMIC = new SkillResources(null);
-
-		private final List<SkillResource> files;
-
-		private SkillResources(List<SkillResource> files) {
-			this.files = files;
+		/** A skill whose {@code resources} list these files. */
+		static SkillResources files(List<SkillResource> entries) {
+			return new Files(entries);
 		}
 
-		public static SkillResources of(List<SkillResource> files) {
-			Assert.notNull(files, "files must not be null");
-			return new SkillResources(List.copyOf(files));
+		/** A skill whose content is generated, so that it has no digests to verify. */
+		static SkillResources dynamic() {
+			return Dynamic.INSTANCE;
 		}
 
-		public static SkillResources dynamic() {
-			return DYNAMIC;
-		}
-
-		public boolean isDynamic() {
-			return this.files == null;
-		}
-
-		/** The skill's files, or {@code null} if {@link #isDynamic() dynamic}. */
-		public List<SkillResource> files() {
-			return this.files;
-		}
-
-		@JsonValue
-		Object toJson() {
-			return isDynamic() ? DYNAMIC_MARKER : this.files;
-		}
-
-		// Any value other than an array or "dynamic" makes the entry invalid.
+		/**
+		 * Reads the wire form: an array of {@code {uri, digest, size}} objects, or
+		 * {@code "dynamic"}. Any other value, or an array with an entry that is not such
+		 * an object, is an {@link Invalid} manifest, which {@link Skill#violations()}
+		 * reports, so that one invalid skill does not fail the listing it is part of. A
+		 * missing field of an entry is defaulted, with a warning, as for
+		 * {@link SkillResource}.
+		 */
 		@JsonCreator(mode = JsonCreator.Mode.DELEGATING)
-		static SkillResources fromJson(Object value) {
+		private static SkillResources fromJson(Object value) {
 			if (DYNAMIC_MARKER.equals(value)) {
-				return DYNAMIC;
+				return dynamic();
 			}
-			if (!(value instanceof List<?> list)) {
-				throw new IllegalArgumentException("resources must be an array or \"dynamic\"");
-			}
-			List<SkillResource> files = new ArrayList<>(list.size());
-			for (Object item : list) {
-				if (!(item instanceof Map<?, ?> map) || !(map.get("uri") instanceof String uri)
-						|| !(map.get("digest") instanceof String digest) || !(map.get("size") instanceof Number size)) {
-					throw new IllegalArgumentException("resources[] must be {uri, digest, size} objects");
+			if (value instanceof List<?> items) {
+				List<SkillResource> entries = new ArrayList<>(items.size());
+				for (Object item : items) {
+					SkillResource entry = item instanceof Map<?, ?> map ? entryOf(map) : null;
+					if (entry == null) {
+						return invalid();
+					}
+					entries.add(entry);
 				}
-				files.add(new SkillResource(uri, digest, size.longValue()));
+				return files(entries);
 			}
-			return of(files);
+			return invalid();
 		}
 
-		@Override
-		public boolean equals(Object other) {
-			return other instanceof SkillResources that && Objects.equals(this.files, that.files);
+		private static SkillResources invalid() {
+			logger.warn("SkillResources: {}; the skill is invalid", INVALID_PROBLEM);
+			return new Invalid(INVALID_PROBLEM);
 		}
 
-		@Override
-		public int hashCode() {
-			return Objects.hashCode(this.files);
+		private static @Nullable SkillResource entryOf(Map<?, ?> map) {
+			Object uri = map.get("uri");
+			Object digest = map.get("digest");
+			Object size = map.get("size");
+			boolean wellTyped = (uri == null || uri instanceof String) && (digest == null || digest instanceof String)
+					&& (size == null || size instanceof Number number && number.doubleValue() == number.longValue());
+			return wellTyped ? SkillResource.fromJson((String) uri, (String) digest,
+					size != null ? ((Number) size).longValue() : null) : null;
 		}
 
-		@Override
-		public String toString() {
-			return String.valueOf(toJson());
+		/** The wire form. */
+		@JsonValue
+		Object toJson();
+
+		/**
+		 * The files of a skill: {@code SKILL.md} and every supporting file, each once.
+		 * Immutable.
+		 */
+		record Files(List<SkillResource> entries) implements SkillResources {
+
+			public Files {
+				Assert.notNull(entries, "entries must not be null");
+				entries = List.copyOf(entries);
+			}
+
+			@Override
+			public Object toJson() {
+				return this.entries;
+			}
+
+		}
+
+		/**
+		 * The marker of a skill that offers no content integrity.
+		 */
+		enum Dynamic implements SkillResources {
+
+			INSTANCE;
+
+			@Override
+			public Object toJson() {
+				return DYNAMIC_MARKER;
+			}
+
+		}
+
+		/**
+		 * A {@code resources} value that is neither an array of files nor
+		 * {@code "dynamic"}: what a peer sent is not a manifest, so the skill is invalid.
+		 * Only parsing produces it. It is written as an empty array, which is invalid
+		 * too.
+		 */
+		final class Invalid implements SkillResources {
+
+			private final String problem;
+
+			private Invalid(String problem) {
+				Assert.notNull(problem, "problem must not be null");
+				this.problem = problem;
+			}
+
+			/** What is wrong with the value; the value itself is not kept. */
+			public String problem() {
+				return this.problem;
+			}
+
+			@Override
+			public Object toJson() {
+				return List.of();
+			}
+
+			@Override
+			public boolean equals(Object other) {
+				return other instanceof Invalid invalid && this.problem.equals(invalid.problem);
+			}
+
+			@Override
+			public int hashCode() {
+				return this.problem.hashCode();
+			}
+
+			@Override
+			public String toString() {
+				return "Invalid[problem=" + this.problem + "]";
+			}
+
 		}
 
 	}
 
 	/**
-	 * A skill entry of {@code skills/list} and {@code skills/get}. Constructing or
-	 * deserializing one enforces the SEP-2640 rules: a valid {@code name} matching the
-	 * URI, a {@code description}, and, unless dynamic, a duplicate-free resource list of
-	 * files within the skill that includes {@code SKILL.md}.
+	 * The entry for a single skill, as {@code skills/list} and {@code skills/get} return
+	 * it. A complete manifest of the skill: a host needs nothing more to register,
+	 * present and verify it.
+	 * <p>
+	 * Parsing is lenient; the SEP-2640 rules are those of {@link #violations()}. A server
+	 * must not send, and a host must not load, a skill that has violations.
+	 *
+	 * @param uri the URI of the {@code SKILL.md} of the skill, readable with
+	 * {@code resources/read}; its last segment before {@code /SKILL.md} is the skill's
+	 * name
+	 * @param frontmatter the YAML frontmatter of {@code SKILL.md}, verbatim as a JSON
+	 * object. {@code name} and {@code description} are always present, and everything
+	 * else the author wrote passes through unchanged
+	 * @param resources the files of the skill, or {@link SkillResources#dynamic()}
+	 * @param meta extension metadata; keys defined by the Skills extension have the
+	 * prefix {@code io.modelcontextprotocol.skills/}
 	 */
 	@JsonInclude(JsonInclude.Include.NON_ABSENT)
 	@JsonIgnoreProperties(ignoreUnknown = true)
@@ -307,52 +342,153 @@ public final class SkillsSchema {
 		@JsonProperty("resources") SkillResources resources,
 		@JsonProperty("_meta") Map<String, Object> meta) { // @formatter:on
 
-		// Stricter than other records, with no lenient fromJson: hosts must not load an
-		// invalid entry.
 		public Skill {
 			Assert.notNull(uri, "uri must not be null");
 			Assert.notNull(frontmatter, "frontmatter must not be null");
 			Assert.notNull(resources, "resources must not be null");
 			frontmatter = Collections.unmodifiableMap(new LinkedHashMap<>(frontmatter));
-			validate(uri, frontmatter, resources);
 		}
 
-		private static void validate(String uri, Map<String, Object> frontmatter, SkillResources resources) {
-			String uriName = skillName(uri);
-			if (!(frontmatter.get("name") instanceof String name) || name.length() > 64
+		@JsonCreator
+		static Skill fromJson(@JsonProperty("uri") String uri,
+				@JsonProperty("frontmatter") Map<String, Object> frontmatter,
+				@JsonProperty("resources") SkillResources resources, @JsonProperty("_meta") Map<String, Object> meta) {
+			if (uri == null || frontmatter == null || resources == null) {
+				List<String> missing = new ArrayList<>();
+				if (uri == null) {
+					missing.add("uri -> ''");
+					uri = "";
+				}
+				if (frontmatter == null) {
+					missing.add("frontmatter -> {}");
+					frontmatter = Map.of();
+				}
+				if (resources == null) {
+					missing.add("resources -> []");
+					resources = SkillResources.files(List.of());
+				}
+				logger.warn("Skill: missing required fields during deserialization: {}", String.join(", ", missing));
+			}
+			return new Skill(uri, frontmatter, resources, meta);
+		}
+
+		/**
+		 * The {@code name} of the frontmatter, or {@code null} if it is not a string.
+		 */
+		public @Nullable String name() {
+			return this.frontmatter.get("name") instanceof String name ? name : null;
+		}
+
+		/**
+		 * The {@code description} of the frontmatter, or {@code null} if it is not a
+		 * string.
+		 */
+		public @Nullable String description() {
+			return this.frontmatter.get("description") instanceof String description ? description : null;
+		}
+
+		/**
+		 * The ways in which this entry breaks SEP-2640; empty if it is valid.
+		 * <ul>
+		 * <li>the {@code uri} is a full resource URI that ends with {@code /SKILL.md},
+		 * with a safe skill root before it ({@link SkillUris#isSkillMdUri(String)}: a
+		 * scheme, no {@code .}, {@code ..} or empty segment, no {@code ?}, {@code #},
+		 * backslash, {@code %2F}, {@code %5C} or {@code %00}), and the segment before
+		 * {@code /SKILL.md} equals {@code frontmatter.name}, in the case it is written in
+		 * (also where it is the authority, as in {@code skill://refunds/SKILL.md});
+		 * <li>{@code frontmatter.name} has 1-64 characters, each of {@code a-z},
+		 * {@code 0-9} or a hyphen, with no leading, trailing or consecutive hyphen;
+		 * <li>{@code frontmatter.description} has 1-1024 characters;
+		 * <li>unless {@code resources} is dynamic, it lists the {@code SKILL.md} of the
+		 * skill and files within the skill directory only, each once, a {@code sha256:}
+		 * digest of 64 lowercase hexadecimal characters and a size that is not negative.
+		 * </ul>
+		 * URIs are compared by their {@link SkillUris#uriKey canonical key}, so that two
+		 * spellings of one URI are one entry. The rules are structural: what a host that
+		 * maps a URI onto its file system must also refuse is the host's to decide (see
+		 * the client documentation). The messages quote what a peer sent as it is, so
+		 * escape control characters before logging them. The limits of 512 files and 16
+		 * MiB per skill are for servers to respect and are not checked. Whether the
+		 * frontmatter equals that of {@code SKILL.md} is for the host to check, when it
+		 * reads the file (the modern clients' {@code skillFile} does, with a frontmatter
+		 * parser).
+		 */
+		public List<String> violations() {
+			List<String> violations = new ArrayList<>();
+			// The root is a key already: once per skill, not once per manifest entry.
+			String root = SkillUris.skillRoot(this.uri);
+			if (!SkillUris.isSkillMdUri(this.uri)) {
+				violations.add(root == null ? "uri must end with " + SkillUris.SKILL_FILE_SUFFIX + ": " + this.uri
+						: "uri must not lack a scheme, or have a '.' or '..' segment, an empty segment, '?', '#', a "
+								+ "backslash, an escaped separator or NUL (%2F, %5C, %00); a skill: uri needs a name as its "
+								+ "authority, and another scheme needs '//' before a path (file:///srv/a, not file:/srv/a): "
+								+ this.uri);
+			}
+			String name = name();
+			if (name == null || name.isEmpty() || name.codePointCount(0, name.length()) > MAX_NAME_LENGTH
 					|| !NAME.matcher(name).matches()) {
-				throw new IllegalArgumentException(
-						"Skill " + uri + ": frontmatter name must be 1-64 lowercase letters, digits or hyphens");
+				violations.add("frontmatter.name must be 1-" + MAX_NAME_LENGTH + " characters of a-z, 0-9 or hyphen, "
+						+ "with no leading, trailing or consecutive hyphen: " + this.frontmatter.get("name"));
 			}
-			if (!name.equals(uriName)) {
-				throw new IllegalArgumentException(
-						"Skill " + uri + ": frontmatter name " + name + " does not match the URI");
-			}
-			if (!(frontmatter.get("description") instanceof String description) || description.isEmpty()
-					|| description.length() > 1024) {
-				throw new IllegalArgumentException(
-						"Skill " + uri + ": frontmatter description must have 1-1024 characters");
-			}
-			if (resources.isDynamic()) {
-				return;
-			}
-			URI skill = parse(uri);
-			Set<String> seen = new HashSet<>();
-			for (SkillResource resource : resources.files()) {
-				requireWithinSkill(skill, parse(resource.uri()), resource.uri());
-				if (!seen.add(resource.uri())) {
-					throw new IllegalArgumentException("Skill " + uri + " lists " + resource.uri() + " twice");
+			if (name != null && root != null) {
+				String segment = SkillUris.nameSegment(this.uri);
+				if (!name.equals(segment)) {
+					violations.add("frontmatter.name '" + name + "' must equal the last segment of the uri, '" + segment
+							+ "'");
 				}
 			}
-			if (!seen.contains(uri)) {
-				throw new IllegalArgumentException("Skill " + uri + ": resources must include its SKILL.md");
+			String description = description();
+			if (description == null || description.isEmpty()
+					|| description.codePointCount(0, description.length()) > MAX_DESCRIPTION_LENGTH) {
+				violations.add("frontmatter.description must have 1-" + MAX_DESCRIPTION_LENGTH + " characters");
+			}
+			if (this.resources instanceof SkillResources.Files files) {
+				manifestViolations(files, root, violations);
+			}
+			else if (this.resources instanceof SkillResources.Invalid invalid) {
+				violations.add("resources is not a manifest: " + invalid.problem());
+			}
+			return List.copyOf(violations);
+		}
+
+		private void manifestViolations(SkillResources.Files files, @Nullable String root, List<String> violations) {
+			// By key, so that two spellings of one URI are one entry.
+			String skillKey = SkillUris.uriKey(this.uri);
+			Set<String> seen = new HashSet<>();
+			Set<String> duplicated = new HashSet<>();
+			boolean listsSkillFile = false;
+			for (SkillResource entry : files.entries()) {
+				String entryKey = SkillUris.uriKey(entry.uri());
+				if (!seen.add(entryKey) && duplicated.add(entryKey)) {
+					violations.add("resources contains a duplicate entry: " + entry.uri());
+				}
+				listsSkillFile |= entryKey.equals(skillKey);
+				if (root != null && !SkillUris.isFileWithin(root, entryKey)) {
+					violations.add("resources entry " + entry.uri() + " is not a file within the skill root " + root);
+				}
+				if (!DIGEST.matcher(entry.digest()).matches()) {
+					violations.add("resources entry " + entry.uri()
+							+ ": digest must be sha256: followed by 64 lowercase hexadecimal characters");
+				}
+				if (entry.size() < 0) {
+					violations.add("resources entry " + entry.uri() + ": size must not be negative");
+				}
+			}
+			if (!listsSkillFile) {
+				violations.add("resources must include the " + SKILL_FILE_NAME + " entry " + this.uri);
 			}
 		}
 
+		/**
+		 * Starts a skill whose rules are checked on {@link Builder#build()}.
+		 */
 		public static Builder builder(String uri, Map<String, Object> frontmatter, SkillResources resources) {
 			return new Builder(uri, frontmatter, resources);
 		}
 
+		/**
+		 * Builder of a {@link Skill}.
+		 */
 		public static final class Builder {
 
 			private final String uri;
@@ -378,28 +514,27 @@ public final class SkillsSchema {
 			}
 
 			/**
-			 * @throws IllegalArgumentException if the entry breaks a SEP-2640 rule
+			 * @throws IllegalArgumentException listing every {@link Skill#violations()}
+			 * of the skill, if there are any
 			 */
 			public Skill build() {
-				return new Skill(this.uri, this.frontmatter, this.resources, this.meta);
+				Skill skill = new Skill(this.uri, this.frontmatter, this.resources, this.meta);
+				List<String> violations = skill.violations();
+				Assert.isTrue(violations.isEmpty(), "Invalid skill " + this.uri + ": " + String.join("; ", violations));
+				return skill;
 			}
 
 		}
-	}
-
-	/** The {@code skills/get} parameters. */
-	@JsonInclude(JsonInclude.Include.NON_ABSENT)
-	@JsonIgnoreProperties(ignoreUnknown = true)
-	public record GetSkillRequest( // @formatter:off
-		@JsonProperty("uri") String uri,
-		@JsonProperty("_meta") Map<String, Object> meta) { // @formatter:on
-
-		public GetSkillRequest {
-			Assert.notNull(uri, "uri must not be null");
-		}
 
 	}
 
+	// ---------------------------
+	// skills/list
+	// ---------------------------
+
+	/**
+	 * The result of {@code skills/list}: one page of skills.
+	 */
 	@JsonInclude(JsonInclude.Include.NON_ABSENT)
 	@JsonIgnoreProperties(ignoreUnknown = true)
 	public record ListSkillsResult( // @formatter:off
@@ -415,10 +550,6 @@ public final class SkillsSchema {
 			Assert.notNull(ttlMs, "ttlMs must not be null");
 			Assert.notNull(cacheScope, "cacheScope must not be null");
 			resultType = resultType == null ? ResultType.COMPLETE : resultType;
-			Set<String> uris = new HashSet<>();
-			for (Skill skill : skills) {
-				Assert.isTrue(uris.add(skill.uri()), "skills/list lists skill " + skill.uri() + " twice");
-			}
 		}
 
 		@JsonCreator
@@ -439,6 +570,9 @@ public final class SkillsSchema {
 			return new Builder(skills);
 		}
 
+		/**
+		 * Builder of a {@link ListSkillsResult}.
+		 */
 		public static final class Builder {
 
 			private final List<Skill> skills;
@@ -485,9 +619,30 @@ public final class SkillsSchema {
 		}
 	}
 
+	// ---------------------------
+	// skills/get
+	// ---------------------------
+
 	/**
-	 * The {@code skills/get} result. SEP-2640 leaves caching attributes here open; like
-	 * {@code resources/read} (and the Python SDK) it carries them.
+	 * The params of {@code skills/get}.
+	 *
+	 * @param uri the URI of the {@code SKILL.md} of the skill; the identifier the request
+	 * is dispatched on, so that without it the request is invalid
+	 */
+	@JsonInclude(JsonInclude.Include.NON_ABSENT)
+	@JsonIgnoreProperties(ignoreUnknown = true)
+	public record GetSkillRequest( // @formatter:off
+		@JsonProperty("uri") String uri,
+		@JsonProperty("_meta") Map<String, Object> meta) { // @formatter:on
+
+		public GetSkillRequest {
+			Assert.notNull(uri, "uri must not be null");
+		}
+
+	}
+
+	/**
+	 * The result of {@code skills/get}: the skill at the requested URI.
 	 */
 	@JsonInclude(JsonInclude.Include.NON_ABSENT)
 	@JsonIgnoreProperties(ignoreUnknown = true)
@@ -505,14 +660,15 @@ public final class SkillsSchema {
 			resultType = resultType == null ? ResultType.COMPLETE : resultType;
 		}
 
-		// A missing skill is unprocessable, so only the caching attributes get defaults.
 		@JsonCreator
 		static GetSkillResult fromJson(@JsonProperty("skill") Skill skill, @JsonProperty("ttlMs") Long ttlMs,
 				@JsonProperty("cacheScope") CacheScope cacheScope, @JsonProperty("resultType") String resultType,
 				@JsonProperty("_meta") Map<String, Object> meta) {
-			if (ttlMs == null || cacheScope == null) {
+			if (skill == null || ttlMs == null || cacheScope == null) {
 				logger.warn("GetSkillResult: missing required fields during deserialization; substituting defaults");
 			}
+			// A skill without a uri, a name and files, which has violations
+			skill = skill == null ? new Skill("", Map.of(), SkillResources.files(List.of()), null) : skill;
 			ttlMs = ttlMs == null ? 0L : ttlMs;
 			cacheScope = cacheScope == null ? CacheScope.PRIVATE : cacheScope;
 			return new GetSkillResult(skill, ttlMs, cacheScope, resultType, meta);
@@ -522,6 +678,9 @@ public final class SkillsSchema {
 			return new Builder(skill);
 		}
 
+		/**
+		 * Builder of a {@link GetSkillResult}.
+		 */
 		public static final class Builder {
 
 			private final Skill skill;
@@ -561,27 +720,38 @@ public final class SkillsSchema {
 		}
 	}
 
-	/** The {@code resources/directory/read} parameters. */
+	// ---------------------------
+	// resources/directory/read
+	// ---------------------------
+
+	/**
+	 * The params of {@code resources/directory/read}.
+	 *
+	 * @param uri the URI of the directory resource, without a trailing slash; the
+	 * identifier the request is dispatched on, so that without it the request is invalid
+	 * @param cursor the {@code nextCursor} of the previous page
+	 */
 	@JsonInclude(JsonInclude.Include.NON_ABSENT)
 	@JsonIgnoreProperties(ignoreUnknown = true)
-	public record ReadDirectoryRequest( // @formatter:off
+	public record ReadResourceDirectoryRequest( // @formatter:off
 		@JsonProperty("uri") String uri,
 		@JsonProperty("cursor") String cursor,
 		@JsonProperty("_meta") Map<String, Object> meta) { // @formatter:on
 
-		public ReadDirectoryRequest {
+		public ReadResourceDirectoryRequest {
 			Assert.notNull(uri, "uri must not be null");
 		}
 
 	}
 
 	/**
-	 * The {@code resources/directory/read} result: the directory's direct children, with
-	 * subdirectories carrying the {@value #DIRECTORY_MIME_TYPE} {@code mimeType}.
+	 * The direct children of a directory resource: files with their ordinary metadata and
+	 * subdirectories as resources whose {@code mimeType} is {@link #DIRECTORY_MIME_TYPE}.
+	 * Not recursive.
 	 */
 	@JsonInclude(JsonInclude.Include.NON_ABSENT)
 	@JsonIgnoreProperties(ignoreUnknown = true)
-	public record ReadDirectoryResult( // @formatter:off
+	public record ReadResourceDirectoryResult( // @formatter:off
 		@JsonProperty("resources") List<Resource> resources,
 		@JsonProperty("nextCursor") String nextCursor,
 		@JsonProperty("ttlMs") Long ttlMs,
@@ -589,7 +759,7 @@ public final class SkillsSchema {
 		@JsonProperty("resultType") String resultType,
 		@JsonProperty("_meta") Map<String, Object> meta) implements CacheableResult { // @formatter:on
 
-		public ReadDirectoryResult {
+		public ReadResourceDirectoryResult {
 			Assert.notNull(resources, "resources must not be null");
 			Assert.notNull(ttlMs, "ttlMs must not be null");
 			Assert.notNull(cacheScope, "cacheScope must not be null");
@@ -597,24 +767,79 @@ public final class SkillsSchema {
 		}
 
 		@JsonCreator
-		static ReadDirectoryResult fromJson(@JsonProperty("resources") List<Resource> resources,
+		static ReadResourceDirectoryResult fromJson(@JsonProperty("resources") List<Resource> resources,
 				@JsonProperty("nextCursor") String nextCursor, @JsonProperty("ttlMs") Long ttlMs,
 				@JsonProperty("cacheScope") CacheScope cacheScope, @JsonProperty("resultType") String resultType,
 				@JsonProperty("_meta") Map<String, Object> meta) {
 			if (resources == null || ttlMs == null || cacheScope == null) {
-				logger
-					.warn("ReadDirectoryResult: missing required fields during deserialization; substituting defaults");
+				logger.warn(
+						"ReadResourceDirectoryResult: missing required fields during deserialization; substituting defaults");
 			}
 			resources = resources == null ? List.of() : resources;
 			ttlMs = ttlMs == null ? 0L : ttlMs;
 			cacheScope = cacheScope == null ? CacheScope.PRIVATE : cacheScope;
-			return new ReadDirectoryResult(resources, nextCursor, ttlMs, cacheScope, resultType, meta);
+			return new ReadResourceDirectoryResult(resources, nextCursor, ttlMs, cacheScope, resultType, meta);
+		}
+
+		/**
+		 * The ways in which this page breaks SEP-2640 as the answer for the directory at
+		 * {@code directoryUri}; empty if it is valid. The directory's URI is written
+		 * without a trailing slash, so one with it is a violation, and it must be a safe
+		 * directory ({@link SkillUris#isSafeDirectoryUri}), so one that is not is a
+		 * violation too, whatever its children are: the same rule that refuses the
+		 * request. Every child must be a direct child of the directory (its URI is the
+		 * directory's followed by one safe segment), listed once, and have a name; a
+		 * {@code null} entry is a violation. Its {@code mimeType},
+		 * {@link #DIRECTORY_MIME_TYPE} for a subdirectory, is that of a {@link Resource}
+		 * and so is not required. URIs are compared by their {@link SkillUris#uriKey
+		 * canonical key}. The messages quote what a peer sent as
+		 * {@link Skill#violations()} does.
+		 */
+		public List<String> violations(String directoryUri) {
+			Assert.notNull(directoryUri, "directoryUri must not be null");
+			List<String> violations = new ArrayList<>();
+			boolean trailingSlash = directoryUri.endsWith("/");
+			if (trailingSlash) {
+				violations.add("the directory uri must not have a trailing slash: " + directoryUri);
+			}
+			else if (!SkillUris.isSafeDirectoryUri(directoryUri)) {
+				// The children are judged against this URI, so an unsafe one would vouch
+				// for anything.
+				violations.add("the directory uri is not a safe skill directory (a scheme, and no '.' or '..' "
+						+ "segment, empty segment, '?', '#', backslash, %2F, %5C or %00; another scheme than skill "
+						+ "needs '//' before a path: file:///srv/a, not file:/srv/a): " + directoryUri);
+			}
+			String prefix = SkillUris.uriKey(trailingSlash ? directoryUri : directoryUri + "/");
+			Set<String> seen = new HashSet<>();
+			for (Resource child : this.resources) {
+				if (child == null) {
+					violations.add("resources contains a null entry");
+					continue;
+				}
+				String uri = child.uri();
+				String key = SkillUris.uriKey(uri);
+				if (!key.startsWith(prefix) || key.indexOf('/', prefix.length()) >= 0
+						|| !SkillUris.isSafePath(key.substring(prefix.length()))) {
+					violations
+						.add("resources entry " + uri + " is not a direct child of the directory " + directoryUri);
+				}
+				else if (!seen.add(key)) {
+					violations.add("resources contains a duplicate entry: " + uri);
+				}
+				if (child.name().isEmpty()) {
+					violations.add("resources entry " + uri + " has no name");
+				}
+			}
+			return List.copyOf(violations);
 		}
 
 		public static Builder builder(List<Resource> resources) {
 			return new Builder(resources);
 		}
 
+		/**
+		 * Builder of a {@link ReadResourceDirectoryResult}.
+		 */
 		public static final class Builder {
 
 			private final List<Resource> resources;
@@ -654,8 +879,9 @@ public final class SkillsSchema {
 				return this;
 			}
 
-			public ReadDirectoryResult build() {
-				return new ReadDirectoryResult(resources, nextCursor, ttlMs, cacheScope, ResultType.COMPLETE, meta);
+			public ReadResourceDirectoryResult build() {
+				return new ReadResourceDirectoryResult(resources, nextCursor, ttlMs, cacheScope, ResultType.COMPLETE,
+						meta);
 			}
 
 		}

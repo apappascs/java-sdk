@@ -75,6 +75,14 @@ jobs:
             --url http://localhost:8081/mcp \
             --requirements 2026-07-28
 
+      - name: Run Skills extension (SEP-2640) conformance tests
+        run: |
+          for scenario in sep-2640-skills-enumeration sep-2640-skills-manifest sep-2640-skills-directory; do
+            npx --yes "$CONFORMANCE" server \
+              --url http://localhost:8081/mcp \
+              --scenario "$scenario"
+          done
+
   client:
     name: Client Conformance
     runs-on: ubuntu-latest

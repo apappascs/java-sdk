@@ -6,18 +6,26 @@ package io.modelcontextprotocol.modern.server.feature;
 
 import io.modelcontextprotocol.modern.SkillsSchema.Skill;
 import io.modelcontextprotocol.modern.server.McpRequestContext;
+import org.jspecify.annotations.Nullable;
 
 /**
  * The blocking counterpart of {@link McpAsyncSkillRepository}.
+ * <p>
+ * Beta extension (SEP-2640), may change in a minor release.
+ *
+ * @author Tarun Agarwal
+ * @author Alexandros Pappas
  */
 public interface McpSyncSkillRepository {
 
-	SkillsPage list(McpRequestContext ctx, String cursor);
+	SkillsPage list(McpRequestContext ctx, @Nullable String cursor);
 
 	/**
-	 * The skill whose {@code SKILL.md} has this URI, or {@code null} if there is none.
+	 * See {@link McpAsyncSkillRepository#find}, which says that the {@code uri} is
+	 * untrusted input that the feature has already checked; {@code null} if there is
+	 * none.
 	 */
-	Skill find(McpRequestContext ctx, String uri);
+	@Nullable Skill find(McpRequestContext ctx, String uri);
 
 	/** See {@link McpAsyncSkillRepository#supportsDirectoryRead()}. */
 	default boolean supportsDirectoryRead() {
@@ -25,11 +33,12 @@ public interface McpSyncSkillRepository {
 	}
 
 	/**
-	 * See {@link McpAsyncSkillRepository#readDirectory}; {@code null} if {@code uri} is
-	 * not a directory this server serves.
+	 * See {@link McpAsyncSkillRepository#readDirectory}, which says that the {@code uri}
+	 * is untrusted input that the feature has already checked; {@code null} if there is
+	 * none.
 	 */
-	default ResourcesPage readDirectory(McpRequestContext ctx, String uri, String cursor) {
-		throw new UnsupportedOperationException("resources/directory/read is not supported");
+	default @Nullable ResourcesPage readDirectory(McpRequestContext ctx, String uri, @Nullable String cursor) {
+		return null;
 	}
 
 }
