@@ -678,7 +678,8 @@ What the feature enforces:
   description has 1-1024 characters, the URI is a full resource URI of a `SKILL.md` in a skill directory with no `.`,
   `..` or empty segment, `?`, `#`, backslash, `%2F`, `%5C` or `%00` (`skill://<name>/...` has a non-empty authority),
   every file of the manifest is within that directory, `SKILL.md` is listed, each file once, with a lowercase `sha256:`
-  digest. These `SkillUris` rules are structural. Whether a URI is safe to map onto a file system is a host duty.
+  digest. These `SkillUris` rules are structural. Whether a URI is safe to map onto a file system is a host duty, see
+  the [host checklist](client-modern.md#host-checklist).
 - **The frontmatter is not checked against the file.** The listed `frontmatter` must equal the YAML frontmatter of
   `SKILL.md` (*Frontmatter* in the specification), but the SDK has no YAML parser: derive it from the file in the
   code that builds your repository, and quote values that YAML versions type differently

@@ -129,6 +129,10 @@ jobs:
         - http-invalid-tool-headers
         - json-schema-ref-no-deref
         - json-schema-2020-12-preservation
+        - sep-2640-client-no-prefetch
+        - sep-2640-client-verify-digest
+        - sep-2640-client-verify-size
+        - sep-2640-client-verify-frontmatter
     steps:
       - uses: actions/checkout@v7
 
@@ -148,11 +152,46 @@ jobs:
           node-version: '22'
 
       - name: Run conformance test
+        if: ${{ !startsWith(matrix.scenario, 'sep-2640-') }}
         run: |
           npx --yes "$CONFORMANCE" client \
             --command 'java -jar conformance-tests/client-modern/target/client-modern-*-SNAPSHOT.jar' \
             --scenario ${{ matrix.scenario }} \
             --spec-version 2026-07-28
+
+      # The SEP-2640 scenarios are extension scenarios, off the spec timeline: with
+      # --spec-version the suite skips them and exits 0, so they run without it.
+      #
+      # The suite ignores the client's exit code in the verify scenarios and reports a
+      # client that never lists skills as SKIPPED, which still ends in "OVERALL: PASSED".
+      # The wrapper script records the client's exit code, and the step fails unless the
+      # client exited 0 and every check of the run is SUCCESS. The suite splits --command
+      # on spaces, so the wrapper has to be a script file.
+      - name: Run Skills extension (SEP-2640) conformance test
+        if: ${{ startsWith(matrix.scenario, 'sep-2640-') }}
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+          RC_DIR: ${{ runner.temp }}/skills-conformance/rc
+        run: |
+          client_dir="$PWD/conformance-tests/client-modern"
+          results="$RUNNER_TEMP/skills-conformance/out"
+          mkdir -p "$RC_DIR"
+          npx --yes "$CONFORMANCE" client \
+            --command "$client_dir/conformance-client.sh java -jar $client_dir/target/client-modern-*-SNAPSHOT.jar" \
+            --scenario "$SCENARIO" \
+            --output-dir "$results"
+          [ "$(cat "$RC_DIR/$SCENARIO.rc")" = 0 ] || { echo "::error::The client did not exit 0"; exit 1; }
+          jq -e 'length > 0 and all(.[]; .status == "SUCCESS")' "$results/$SCENARIO"-*/checks.json > /dev/null \
+            || { echo "::error::Not every check is SUCCESS (a SKIPPED check counts as a failure)"; exit 1; }
+
+      # stdout.txt and stderr.txt of the client and the checks.json of the run, to debug a failed gate
+      - name: Upload Skills extension (SEP-2640) conformance results
+        if: ${{ always() && startsWith(matrix.scenario, 'sep-2640-') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: skills-conformance-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/skills-conformance
+          if-no-files-found: ignore
 
   auth:
     name: Auth Conformance

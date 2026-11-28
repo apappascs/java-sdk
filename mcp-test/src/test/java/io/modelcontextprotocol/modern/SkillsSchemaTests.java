@@ -119,6 +119,36 @@ class SkillsSchemaTests {
 		assertThat(SkillResource.of("u", new byte[] { 0, (byte) 0xFF }).digest()).matches("sha256:[0-9a-f]{64}");
 	}
 
+	record Match(SkillResource resource, byte[] content, boolean matches) {
+	}
+
+	private static Named<Match> match(String name, SkillResource resource, byte[] content, boolean matches) {
+		return Named.of(name, new Match(resource, content, matches));
+	}
+
+	static Stream<Named<Match>> matches() {
+		SkillResource hello = SkillResource.of("u", utf8("hello"));
+		SkillResource accent = SkillResource.of("u", utf8("é"));
+		SkillResource binary = SkillResource.of("u", new byte[] { 0, (byte) 0xFF });
+		return Stream.of(match("the exact content", hello, utf8("hello"), true),
+				match("one byte changed", hello, utf8("hellp"), false),
+				match("one byte more", hello, utf8("hello!"), false), match("no content", hello, new byte[0], false),
+				// the digest is right for "hello" but the size says otherwise
+				match("a wrong size and the right digest", new SkillResource("u", HELLO_DIGEST, 6L), utf8("hello"),
+						false),
+				match("the exact bytes of a character", accent, utf8("é"), true),
+				match("the same character in another encoding", accent, "é".getBytes(StandardCharsets.ISO_8859_1),
+						false),
+				match("the exact binary content", binary, new byte[] { 0, (byte) 0xFF }, true),
+				match("another binary content", binary, new byte[] { 0, (byte) 0xFE }, false));
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("matches")
+	void matchesChecksTheSizeAndTheDigestOfTheBytes(Match match) {
+		assertThat(match.resource().matches(match.content())).isEqualTo(match.matches());
+	}
+
 	// ---------------------------
 	// SkillResources: array or "dynamic"
 	// ---------------------------
@@ -739,6 +769,54 @@ class SkillsSchemaTests {
 				SkillResources.files(List.of(file(uri, "# X"), file(root + "/references/a.md", "a"))));
 
 		assertThat(skill.violations()).as(uri).isEmpty();
+		assertThat(skill.contains(uri)).isTrue();
+		assertThat(skill.contains(root + "/references/a.md")).isTrue();
+		assertThat(skill.contains(root)).isFalse();
+		assertThat(skill.contains("urn:skills:other/references/a.md")).isFalse();
+		assertThat(skill.contains(root + "/../y.md")).isFalse();
+	}
+
+	// ---------------------------
+	// Skill.contains
+	// ---------------------------
+
+	// SEP-2640, Relative References
+	@ParameterizedTest
+	@ValueSource(strings = { SKILL_URI, EMAIL_URI, "SKILL://ACME/billing/refunds/examples/%65mail.md",
+			ROOT + "a/b/c.txt", ROOT + "not-in-the-manifest.md" })
+	void containsAcceptsTheSkillFileAndFilesWithinItsRoot(String within) {
+		assertThat(validSkill().contains(within)).isTrue();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "skill://acme/billing/other/x.md", "skill://acme/billing/refunds-extra/x.md",
+			"skill://acme/billing/refunds", ROOT, "skill://other/SKILL.md", "file:///etc/passwd", "../x", "",
+			ROOT + "../other/x.md", ROOT + "%2e%2e/other/x.md", ROOT + "/x.md", ROOT + "x.md?q", ROOT + "x%2Fy.md",
+			ROOT + "..%2f..%2fy.md", ROOT + "a%00b" })
+	void containsRefusesWhatIsOutsideItsRoot(String outside) {
+		assertThat(validSkill().contains(outside)).isFalse();
+	}
+
+	// What a host that does what the javadoc says (checks contains() for every file it
+	// reads) must not be open to: the skill's own root is part of the answer.
+	@ParameterizedTest
+	@ValueSource(strings = { "/SKILL.md", "file:///SKILL.md", "skill://a/../SKILL.md",
+			"skill://a/%2e%2e/%2e%2e/SKILL.md", "skill:///SKILL.md", "skill://a//SKILL.md", "SKILL.md" })
+	void containsIsFalseForASkillWhoseRootIsUnsafe(String unsafeSkillUri) {
+		String root = unsafeSkillUri.substring(0, Math.max(0, unsafeSkillUri.length() - "/SKILL.md".length()));
+		Skill skill = dynamicAt(unsafeSkillUri, "x");
+
+		assertThat(skill.violations()).isNotEmpty();
+		for (String file : List.of(unsafeSkillUri, root + "/x", root + "/etc/passwd", "/etc/passwd",
+				"file:///etc/passwd", "skill://a/../x", "skill://a/%2e%2e/%2e%2e/etc", "C:/Windows/win.ini")) {
+			assertThat(skill.contains(file)).as(file).isFalse();
+		}
+	}
+
+	@Test
+	void containsIsFalseForASkillWithoutARoot() {
+		assertThat(dynamicAt("skill://acme/billing/refunds", "refunds").contains("skill://acme/billing/refunds/x.md"))
+			.isFalse();
 	}
 
 	// ---------------------------
@@ -865,6 +943,7 @@ class SkillsSchemaTests {
 				rejects("ListSkillsResult.builder(null)", () -> ListSkillsResult.builder(null)),
 				rejects("GetSkillResult.builder(null)", () -> GetSkillResult.builder(null)),
 				rejects("ReadResourceDirectoryResult.builder(null)", () -> ReadResourceDirectoryResult.builder(null)),
+				rejects("Skill.contains(null)", () -> skill.contains(null)),
 				rejects("SkillUris.isSkillMdUri(null)", () -> SkillUris.isSkillMdUri(null)));
 	}
 

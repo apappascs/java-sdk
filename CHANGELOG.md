@@ -31,8 +31,10 @@ Versioning follows [Semantic Versioning](https://semver.org/); see
   logging are not supported. The API may change in minor releases until 3.0. See
   [MCP Client (2026-07-28)](docs/client-modern.md).
 - Support for the [Skills extension (SEP-2640)](https://modelcontextprotocol.io/extensions/skills/overview) in the
-  2026-07-28 server (`SkillsFeature`, with the new `McpFeature.validate(ServerCapabilities)` hook). Beta: the
-  API may change in minor releases until 3.0. See [server](docs/server-modern.md#skills-extension).
+  2026-07-28 server (`SkillsFeature`, with the new `McpFeature.validate(ServerCapabilities)` hook) and client
+  (`skills()`, `skill(uri)`, `skillDirectory(uri)` and `skillFile(skill, uri)`, which verifies size, digest and
+  frontmatter). Beta: the API may change in minor releases until 3.0. See
+  [server](docs/server-modern.md#skills-extension) and [client](docs/client-modern.md#skills-extension).
 - Add `McpTransportContext.putAll(Map)`, returning a context that combines an
   existing context with additional entries, which take precedence.
 - `McpTransportContext` no longer compares contexts by their contents in

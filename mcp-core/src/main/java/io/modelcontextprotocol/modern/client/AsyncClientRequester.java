@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import io.modelcontextprotocol.json.McpJsonMapper;
 import io.modelcontextprotocol.modern.McpSchema;
 import io.modelcontextprotocol.modern.McpSchema.CallToolResult;
 import io.modelcontextprotocol.modern.McpSchema.InputRequiredResult;
@@ -48,6 +49,10 @@ final class AsyncClientRequester {
 	 */
 	CallSettings<Mono<?>> settings() {
 		return this.settings;
+	}
+
+	McpJsonMapper jsonMapper() {
+		return this.requests.jsonMapper();
 	}
 
 	int maxListPages() {

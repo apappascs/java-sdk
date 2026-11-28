@@ -88,6 +88,8 @@ public final class McpClient {
 
 		private int maxListPages = DEFAULT_MAX_LIST_PAGES;
 
+		@Nullable SkillFrontmatterParser skillFrontmatterParser;
+
 		private List<String> protocolVersions = List.of(McpSchema.LATEST_PROTOCOL_VERSION);
 
 		Builder(McpClientTransport transport) {
@@ -156,6 +158,20 @@ public final class McpClient {
 		public B maxListPages(int maxListPages) {
 			Assert.isTrue(maxListPages > 0, "maxListPages must be positive");
 			this.maxListPages = maxListPages;
+			return self();
+		}
+
+		/**
+		 * The parser of the YAML frontmatter of a skill's {@code SKILL.md}. The
+		 * specification requires a host to compare the frontmatter of the
+		 * {@code SKILL.md} it fetched, field by field, with the frontmatter the server
+		 * listed, and not to load the skill on any difference. The SDK parses no YAML, so
+		 * reading a {@code SKILL.md} through {@code skillFile(skill, uri)} needs this
+		 * parser, or {@code skipFrontmatterCheck()} on that read.
+		 */
+		public B skillFrontmatterParser(SkillFrontmatterParser parser) {
+			Assert.notNull(parser, "parser must not be null");
+			this.skillFrontmatterParser = parser;
 			return self();
 		}
 
@@ -240,7 +256,8 @@ public final class McpClient {
 		 * Builds an asynchronous client.
 		 */
 		public McpAsyncClient build() {
-			return new McpAsyncClient(new AsyncClientRequester(requests(), settings(this.handlers)));
+			return new McpAsyncClient(new AsyncClientRequester(requests(), settings(this.handlers)),
+					this.skillFrontmatterParser);
 		}
 
 	}
@@ -311,7 +328,8 @@ public final class McpClient {
 		 */
 		public McpSyncClient build() {
 			return new McpSyncClient(
-					new SyncClientRequester(requests(), settings(this.handlers), this.transportContextProvider));
+					new SyncClientRequester(requests(), settings(this.handlers), this.transportContextProvider),
+					this.skillFrontmatterParser);
 		}
 
 	}

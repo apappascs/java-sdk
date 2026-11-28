@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 import io.modelcontextprotocol.common.McpTransportContext;
@@ -44,6 +45,15 @@ import io.modelcontextprotocol.modern.McpSchema.ReadResourceRequest;
 import io.modelcontextprotocol.modern.McpSchema.ReadResourceResult;
 import io.modelcontextprotocol.modern.McpSchema.SubscriptionFilter;
 import io.modelcontextprotocol.modern.McpSchema.Tool;
+import io.modelcontextprotocol.modern.SkillUris;
+import io.modelcontextprotocol.modern.SkillsSchema;
+import io.modelcontextprotocol.modern.SkillsSchema.GetSkillRequest;
+import io.modelcontextprotocol.modern.SkillsSchema.GetSkillResult;
+import io.modelcontextprotocol.modern.SkillsSchema.ListSkillsResult;
+import io.modelcontextprotocol.modern.SkillsSchema.ReadResourceDirectoryRequest;
+import io.modelcontextprotocol.modern.SkillsSchema.ReadResourceDirectoryResult;
+import io.modelcontextprotocol.modern.SkillsSchema.Skill;
+import io.modelcontextprotocol.modern.SkillsSchema.SkillResource;
 import io.modelcontextprotocol.util.Assert;
 import org.jspecify.annotations.Nullable;
 import reactor.core.publisher.Flux;
@@ -70,7 +80,11 @@ import reactor.core.publisher.Mono;
  * A call fails with {@link McpException} when the server answers with an error,
  * {@link McpTimeoutException} when a timeout expires, {@link McpResponseLostException}
  * when an exchange breaks before its response arrives, and
- * {@link McpInvalidResultException} when a result can't be accepted.
+ * {@link McpInvalidResultException} when a result can't be accepted. The skills
+ * operations of the Skills extension also fail with
+ * {@link McpUnsupportedExtensionException} when the server doesn't advertise the
+ * extension, and reading a skill file with {@link McpSkillVerificationException} when the
+ * file doesn't match its skill's manifest.
  *
  * @author Dariusz Jędrzejczyk
  */
@@ -80,8 +94,11 @@ public final class McpAsyncClient {
 
 	private final DiscoverCache discoverCache = new DiscoverCache();
 
-	McpAsyncClient(AsyncClientRequester requester) {
+	@Nullable private final SkillFrontmatterParser frontmatterParser;
+
+	McpAsyncClient(AsyncClientRequester requester, @Nullable SkillFrontmatterParser frontmatterParser) {
 		this.requester = requester;
+		this.frontmatterParser = frontmatterParser;
 	}
 
 	/**
@@ -148,6 +165,62 @@ public final class McpAsyncClient {
 	public ResourceSpec resource(String uri) {
 		Assert.hasText(uri, "uri must not be empty");
 		return new ResourceSpec(this.requester, uri, null, null, this.requester.settings());
+	}
+
+	/**
+	 * Lists one page of the server's skills ({@code skills/list}) when it advertises the
+	 * Skills extension (SEP-2640); see {@link ListSkillsSpec}. The call fails with
+	 * {@link McpUnsupportedExtensionException}, and sends no request, if the server
+	 * doesn't advertise the extension.
+	 */
+	public ListSkillsSpec skills() {
+		return new ListSkillsSpec(this.requester, this::discover, null, this.requester.settings());
+	}
+
+	/**
+	 * Gets the skill at {@code uri} ({@code skills/get}), listed or not, when the server
+	 * advertises the Skills extension. Like every call of this client, the {@code Mono}
+	 * of the spec's call fails when subscribed, and sends no request, with an
+	 * {@link IllegalArgumentException} if {@code uri} is not that of a {@code SKILL.md}
+	 * and with {@link McpUnsupportedExtensionException} if the extension is not
+	 * advertised.
+	 * @throws IllegalArgumentException if {@code uri} is empty
+	 */
+	public SkillSpec skill(String uri) {
+		Assert.hasText(uri, "uri must not be empty");
+		return new SkillSpec(this.requester, this::discover, uri, this.requester.settings());
+	}
+
+	/**
+	 * Lists one page of the direct children of the directory at {@code uri}
+	 * ({@code resources/directory/read}) when the server advertises {@code directoryRead}
+	 * for the Skills extension; see {@link SkillDirectorySpec}. The {@code Mono} of the
+	 * spec's call fails when subscribed, and sends no request, with an
+	 * {@link IllegalArgumentException} if {@code uri} ends with a slash or is not a safe
+	 * skill directory ({@link SkillUris#isSafeDirectoryUri}), and with
+	 * {@link McpUnsupportedExtensionException} if {@code directoryRead} is not
+	 * advertised.
+	 * @throws IllegalArgumentException if {@code uri} is empty
+	 */
+	public SkillDirectorySpec skillDirectory(String uri) {
+		Assert.hasText(uri, "uri must not be empty");
+		return new SkillDirectorySpec(this.requester, this::discover, uri, null, this.requester.settings());
+	}
+
+	/**
+	 * Reads the file at {@code uri} of {@code skill} ({@code resources/read}) and
+	 * verifies it against the manifest of the skill, as {@link SkillFileSpec} says.
+	 * Nothing is read until the spec's {@code read()} is called, whose {@code Mono} fails
+	 * with an {@link IllegalArgumentException}, and sends no request, if {@code skill}
+	 * breaks SEP-2640 ({@link Skill#violations()}).
+	 * @throws IllegalArgumentException if {@code skill} or {@code uri} is missing or
+	 * empty
+	 */
+	public SkillFileSpec skillFile(Skill skill, String uri) {
+		Assert.notNull(skill, "skill must not be null");
+		Assert.hasText(uri, "uri must not be empty");
+		return new SkillFileSpec(this.requester, skill, uri, this.frontmatterParser, false, false,
+				this.requester.settings());
 	}
 
 	/**
@@ -635,6 +708,411 @@ public final class McpAsyncClient {
 
 		private ResourceSpec with(CallSettings<Mono<?>> settings) {
 			return new ResourceSpec(this.requester, this.uri, this.inputResponses, this.requestState, settings);
+		}
+
+	}
+
+	/**
+	 * Lists one page of the server's skills. Immutable.
+	 * <p>
+	 * The page leaves out, with a {@code WARN} each, a skill that breaks SEP-2640
+	 * ({@link Skill#violations()}), a {@code null} skill and every repeat of a URI within
+	 * the page, so that one bad skill doesn't hide the others. A skill repeated on
+	 * another page is not detected, and a skill may be listed on none:
+	 * {@link #cursor(String)} walks the pages, and {@link McpAsyncClient#skill} gets any
+	 * skill by URI. A caller that walks the pages stops at a cursor it has already used
+	 * and dedupes the skills. Listing reads no skill file.
+	 */
+	public static final class ListSkillsSpec {
+
+		private final AsyncClientRequester requester;
+
+		private final Supplier<Mono<DiscoverResult>> discover;
+
+		@Nullable private final String cursor;
+
+		private final CallSettings<Mono<?>> settings;
+
+		private ListSkillsSpec(AsyncClientRequester requester, Supplier<Mono<DiscoverResult>> discover,
+				@Nullable String cursor, CallSettings<Mono<?>> settings) {
+			this.requester = requester;
+			this.discover = discover;
+			this.cursor = cursor;
+			this.settings = settings;
+		}
+
+		/**
+		 * The page to list: the {@code nextCursor} of the previous page, or {@code null}
+		 * for the first page.
+		 */
+		public ListSkillsSpec cursor(@Nullable String cursor) {
+			return new ListSkillsSpec(this.requester, this.discover, cursor, this.settings);
+		}
+
+		/**
+		 * The timeout of each exchange, instead of the client's.
+		 */
+		public ListSkillsSpec roundTimeout(Duration roundTimeout) {
+			return with(this.settings.withRoundTimeout(roundTimeout));
+		}
+
+		/**
+		 * The bound on the whole call, instead of the client's.
+		 */
+		public ListSkillsSpec callTimeout(Duration callTimeout) {
+			return with(this.settings.withCallTimeout(callTimeout));
+		}
+
+		/**
+		 * Receives the call's progress, instead of the client's listener. The next
+		 * notification, and the result, wait for the {@code Mono} it returns.
+		 */
+		public ListSkillsSpec progress(Function<ProgressParams, Mono<Void>> listener) {
+			return with(this.settings.withProgress(listener));
+		}
+
+		/**
+		 * Entries added to the {@code _meta} of the request, replacing those set before.
+		 * @throws IllegalArgumentException for {@code progressToken} and keys with the
+		 * {@code io.modelcontextprotocol/} prefix, which the client sets itself
+		 */
+		public ListSkillsSpec meta(Map<String, ?> meta) {
+			return with(this.settings.withMeta(meta));
+		}
+
+		/**
+		 * Lists the page.
+		 */
+		public Mono<ListSkillsResult> list() {
+			return this.discover.get().flatMap(discovered -> {
+				SkillChecks.requireExtension(discovered);
+				return this.requester.call(SkillsSchema.METHOD_SKILLS_LIST, null,
+						new PaginatedRequest(this.cursor, null), this.settings, ListSkillsResult.class);
+			}).map(SkillChecks::listed);
+		}
+
+		private ListSkillsSpec with(CallSettings<Mono<?>> settings) {
+			return new ListSkillsSpec(this.requester, this.discover, this.cursor, settings);
+		}
+
+	}
+
+	/**
+	 * A get of one skill. Immutable.
+	 */
+	public static final class SkillSpec {
+
+		private final AsyncClientRequester requester;
+
+		private final Supplier<Mono<DiscoverResult>> discover;
+
+		private final String uri;
+
+		private final CallSettings<Mono<?>> settings;
+
+		private SkillSpec(AsyncClientRequester requester, Supplier<Mono<DiscoverResult>> discover, String uri,
+				CallSettings<Mono<?>> settings) {
+			this.requester = requester;
+			this.discover = discover;
+			this.uri = uri;
+			this.settings = settings;
+		}
+
+		/**
+		 * The timeout of each exchange, instead of the client's.
+		 */
+		public SkillSpec roundTimeout(Duration roundTimeout) {
+			return with(this.settings.withRoundTimeout(roundTimeout));
+		}
+
+		/**
+		 * The bound on the whole call, instead of the client's.
+		 */
+		public SkillSpec callTimeout(Duration callTimeout) {
+			return with(this.settings.withCallTimeout(callTimeout));
+		}
+
+		/**
+		 * Receives the call's progress, instead of the client's listener. The next
+		 * notification, and the result, wait for the {@code Mono} it returns.
+		 */
+		public SkillSpec progress(Function<ProgressParams, Mono<Void>> listener) {
+			return with(this.settings.withProgress(listener));
+		}
+
+		/**
+		 * Entries added to the {@code _meta} of the request, replacing those set before.
+		 * @throws IllegalArgumentException for {@code progressToken} and keys with the
+		 * {@code io.modelcontextprotocol/} prefix, which the client sets itself
+		 */
+		public SkillSpec meta(Map<String, ?> meta) {
+			return with(this.settings.withMeta(meta));
+		}
+
+		/**
+		 * Gets the skill.
+		 * @throws IllegalArgumentException when the URI is not that of a
+		 * {@code SKILL.md}, before any request
+		 * @throws McpInvalidResultException when the server answers another skill than
+		 * the one asked for, or one that breaks SEP-2640
+		 */
+		public Mono<GetSkillResult> get() {
+			return Mono.defer(() -> {
+				SkillChecks.requireSkillMdUri(this.uri);
+				return this.discover.get();
+			}).flatMap(discovered -> {
+				SkillChecks.requireExtension(discovered);
+				return this.requester.call(SkillsSchema.METHOD_SKILLS_GET, null, new GetSkillRequest(this.uri, null),
+						this.settings, GetSkillResult.class);
+			}).map(result -> SkillChecks.got(this.uri, result));
+		}
+
+		private SkillSpec with(CallSettings<Mono<?>> settings) {
+			return new SkillSpec(this.requester, this.discover, this.uri, settings);
+		}
+
+	}
+
+	/**
+	 * Lists one page of the direct children of a directory of a skill. Immutable.
+	 * <p>
+	 * The children are not read: the page is their metadata. It leaves out, with a
+	 * {@code WARN} each, the children that are not direct children of the directory,
+	 * repeat a URI or have no name. A caller that walks the pages with
+	 * {@link #cursor(String)} stops at a cursor it has already used.
+	 */
+	public static final class SkillDirectorySpec {
+
+		private final AsyncClientRequester requester;
+
+		private final Supplier<Mono<DiscoverResult>> discover;
+
+		private final String uri;
+
+		@Nullable private final String cursor;
+
+		private final CallSettings<Mono<?>> settings;
+
+		private SkillDirectorySpec(AsyncClientRequester requester, Supplier<Mono<DiscoverResult>> discover, String uri,
+				@Nullable String cursor, CallSettings<Mono<?>> settings) {
+			this.requester = requester;
+			this.discover = discover;
+			this.uri = uri;
+			this.cursor = cursor;
+			this.settings = settings;
+		}
+
+		/**
+		 * The page to list: the {@code nextCursor} of the previous page, or {@code null}
+		 * for the first page.
+		 */
+		public SkillDirectorySpec cursor(@Nullable String cursor) {
+			return new SkillDirectorySpec(this.requester, this.discover, this.uri, cursor, this.settings);
+		}
+
+		/**
+		 * The timeout of each exchange, instead of the client's.
+		 */
+		public SkillDirectorySpec roundTimeout(Duration roundTimeout) {
+			return with(this.settings.withRoundTimeout(roundTimeout));
+		}
+
+		/**
+		 * The bound on the whole call, instead of the client's.
+		 */
+		public SkillDirectorySpec callTimeout(Duration callTimeout) {
+			return with(this.settings.withCallTimeout(callTimeout));
+		}
+
+		/**
+		 * Receives the call's progress, instead of the client's listener. The next
+		 * notification, and the result, wait for the {@code Mono} it returns.
+		 */
+		public SkillDirectorySpec progress(Function<ProgressParams, Mono<Void>> listener) {
+			return with(this.settings.withProgress(listener));
+		}
+
+		/**
+		 * Entries added to the {@code _meta} of the request, replacing those set before.
+		 * @throws IllegalArgumentException for {@code progressToken} and keys with the
+		 * {@code io.modelcontextprotocol/} prefix, which the client sets itself
+		 */
+		public SkillDirectorySpec meta(Map<String, ?> meta) {
+			return with(this.settings.withMeta(meta));
+		}
+
+		/**
+		 * Lists the page.
+		 * @throws IllegalArgumentException when the URI ends with a slash or is not a
+		 * safe skill directory, before any request
+		 */
+		public Mono<ReadResourceDirectoryResult> list() {
+			return Mono.defer(() -> {
+				SkillChecks.requireNoTrailingSlash(this.uri);
+				SkillChecks.requireSafeDirectoryUri(this.uri);
+				return this.discover.get();
+			}).flatMap(discovered -> {
+				SkillChecks.requireDirectoryRead(discovered);
+				return this.requester.call(SkillsSchema.METHOD_RESOURCES_DIRECTORY_READ, null,
+						new ReadResourceDirectoryRequest(this.uri, this.cursor, null), this.settings,
+						ReadResourceDirectoryResult.class);
+			}).map(result -> SkillChecks.directoryListed(this.uri, result));
+		}
+
+		private SkillDirectorySpec with(CallSettings<Mono<?>> settings) {
+			return new SkillDirectorySpec(this.requester, this.discover, this.uri, this.cursor, settings);
+		}
+
+	}
+
+	/**
+	 * A read of one file of a skill, verified against the manifest of the skill.
+	 * Immutable.
+	 * <p>
+	 * The file must be within the root of the skill and listed in its manifest, or the
+	 * read fails with {@link McpSkillVerificationException.Reason#UNLISTED} before any
+	 * request. A dynamic skill has no manifest, so its files fail with
+	 * {@link McpSkillVerificationException.Reason#DYNAMIC} unless
+	 * {@link #allowUnverified()} is set. Once read, the raw bytes of the content (the
+	 * UTF-8 bytes of a text, the decoded bytes of a blob) must have the manifest's size
+	 * and SHA-256, or the read fails with
+	 * {@link McpSkillVerificationException.Reason#SIZE} or
+	 * {@link McpSkillVerificationException.Reason#DIGEST}, and the content must not be
+	 * used. To read a file without verifying it, use {@link McpAsyncClient#resource}.
+	 * <p>
+	 * A {@code SKILL.md} is also checked after that: the frontmatter that the client's
+	 * {@link SkillFrontmatterParser} finds in its text must equal the listed one once
+	 * both are normalised through the client's {@code McpJsonMapper}, or the read fails
+	 * with {@link McpSkillVerificationException.Reason#FRONTMATTER}. Without a parser the
+	 * read fails with an {@code IllegalStateException} before any request, unless
+	 * {@link #skipFrontmatterCheck()} is set.
+	 * <p>
+	 * The read is stateless: the host passes only a skill it obtained from this client's
+	 * own server, stops using a skill's files after a failure, and refreshes the skill
+	 * with {@code skill(uri).get()} instead of retrying the same read. See the client
+	 * documentation; the checks are those of {@link SkillVerifier}. They run on the
+	 * thread that received the response, so a host that does heavy work with the result
+	 * should {@code publishOn} its own scheduler.
+	 */
+	public static final class SkillFileSpec {
+
+		private final AsyncClientRequester requester;
+
+		private final Skill skill;
+
+		private final String uri;
+
+		@Nullable private final SkillFrontmatterParser frontmatterParser;
+
+		private final boolean allowUnverified;
+
+		private final boolean skipFrontmatterCheck;
+
+		private final CallSettings<Mono<?>> settings;
+
+		private SkillFileSpec(AsyncClientRequester requester, Skill skill, String uri,
+				@Nullable SkillFrontmatterParser frontmatterParser, boolean allowUnverified,
+				boolean skipFrontmatterCheck, CallSettings<Mono<?>> settings) {
+			this.requester = requester;
+			this.skill = skill;
+			this.uri = uri;
+			this.frontmatterParser = frontmatterParser;
+			this.allowUnverified = allowUnverified;
+			this.skipFrontmatterCheck = skipFrontmatterCheck;
+			this.settings = settings;
+		}
+
+		/**
+		 * Reads a file of a dynamic skill, which has no manifest to verify it against,
+		 * instead of failing with {@link McpSkillVerificationException.Reason#DYNAMIC}.
+		 * What is read is not verified: the file must still be within the skill's root,
+		 * and the answer must be for that one file, but its content is whatever the
+		 * server says. It changes nothing for a skill with a manifest.
+		 */
+		public SkillFileSpec allowUnverified() {
+			return new SkillFileSpec(this.requester, this.skill, this.uri, this.frontmatterParser, true,
+					this.skipFrontmatterCheck, this.settings);
+		}
+
+		/**
+		 * Loads the {@code SKILL.md} without comparing its frontmatter with the one the
+		 * server listed, which the specification requires of a host before it loads a
+		 * skill. Only for a caller that compares them itself, or that accepts the risk
+		 * for this read (a {@code SKILL.md} whose frontmatter says more than the listing,
+		 * for instance {@code allowed-tools}, is not what the user was shown). Without a
+		 * client {@code skillFrontmatterParser}, reading a {@code SKILL.md} fails with an
+		 * {@code IllegalStateException} unless this is set. It changes nothing for
+		 * another file, and the size and digest are still verified.
+		 */
+		public SkillFileSpec skipFrontmatterCheck() {
+			return new SkillFileSpec(this.requester, this.skill, this.uri, this.frontmatterParser, this.allowUnverified,
+					true, this.settings);
+		}
+
+		/**
+		 * The timeout of each exchange, instead of the client's.
+		 */
+		public SkillFileSpec roundTimeout(Duration roundTimeout) {
+			return with(this.settings.withRoundTimeout(roundTimeout));
+		}
+
+		/**
+		 * The bound on the whole read, including the time spent answering input, instead
+		 * of the client's.
+		 */
+		public SkillFileSpec callTimeout(Duration callTimeout) {
+			return with(this.settings.withCallTimeout(callTimeout));
+		}
+
+		/**
+		 * Receives the read's progress, instead of the client's listener. The next
+		 * notification, and the result, wait for the {@code Mono} it returns.
+		 */
+		public SkillFileSpec progress(Function<ProgressParams, Mono<Void>> listener) {
+			return with(this.settings.withProgress(listener));
+		}
+
+		/**
+		 * Entries added to the {@code _meta} of the request, replacing those set before.
+		 * @throws IllegalArgumentException for {@code progressToken} and keys with the
+		 * {@code io.modelcontextprotocol/} prefix, which the client sets itself
+		 */
+		public SkillFileSpec meta(Map<String, ?> meta) {
+			return with(this.settings.withMeta(meta));
+		}
+
+		/**
+		 * Reads the file and emits its contents once they are verified.
+		 * @throws IllegalArgumentException when the skill breaks SEP-2640, before any
+		 * request
+		 * @throws McpSkillVerificationException when the file is not within the skill's
+		 * root or not listed in its manifest (before any request), the skill is dynamic
+		 * and unverified reads are not allowed (before any request), or the content
+		 * doesn't match the manifest
+		 * @throws McpInvalidResultException when the answer doesn't have exactly one
+		 * content to verify, or the content of a blob is not Base64
+		 * @throws IllegalStateException for a {@code SKILL.md} when the client has no
+		 * frontmatter parser and {@link #skipFrontmatterCheck()} is not set, before any
+		 * request
+		 */
+		public Mono<ReadResourceResult> read() {
+			return Mono.defer(() -> {
+				SkillVerifier.requireValid(this.skill);
+				SkillResource entry = SkillVerifier.entry(this.skill, SkillVerifier.index(this.skill), this.uri,
+						this.allowUnverified);
+				SkillChecks.requireFrontmatterCheck(this.skill, this.uri, this.skipFrontmatterCheck,
+						this.frontmatterParser);
+				return this.requester
+					.call(McpSchema.METHOD_RESOURCES_READ, this.uri, ReadResourceRequest.builder(this.uri).build(),
+							this.settings, ReadResourceResult.class)
+					.map(result -> SkillChecks.fileRead(this.skill, this.uri, entry, this.skipFrontmatterCheck,
+							this.frontmatterParser, this.requester.jsonMapper(), result));
+			});
+		}
+
+		private SkillFileSpec with(CallSettings<Mono<?>> settings) {
+			return new SkillFileSpec(this.requester, this.skill, this.uri, this.frontmatterParser, this.allowUnverified,
+					this.skipFrontmatterCheck, settings);
 		}
 
 	}

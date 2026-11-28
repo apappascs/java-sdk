@@ -20,7 +20,13 @@ import io.modelcontextprotocol.modern.McpSchema.InputRequiredResult;
 import io.modelcontextprotocol.modern.McpSchema.Prompt;
 import io.modelcontextprotocol.modern.McpSchema.Resource;
 import io.modelcontextprotocol.modern.McpSchema.Tool;
+import io.modelcontextprotocol.modern.SkillUris;
+import io.modelcontextprotocol.modern.SkillsSchema.Skill;
+import io.modelcontextprotocol.modern.SkillsSchema.SkillResource;
+import io.modelcontextprotocol.modern.SkillsSchema.SkillResources;
 import io.modelcontextprotocol.modern.client.McpClient;
+import io.modelcontextprotocol.modern.client.McpSkillVerificationException;
+import io.modelcontextprotocol.modern.client.McpSkillVerificationException.Reason;
 import io.modelcontextprotocol.modern.client.McpSyncClient;
 import io.modelcontextprotocol.modern.client.transport.HttpClientMcpTransport;
 
@@ -44,7 +50,9 @@ public final class ModernConformanceClient {
 
 	private static final List<String> SCENARIOS = List.of("tools_call", "request-metadata",
 			"sep-2322-client-request-state", "http-standard-headers", "http-custom-headers",
-			"http-invalid-tool-headers", "json-schema-ref-no-deref", "json-schema-2020-12-preservation");
+			"http-invalid-tool-headers", "json-schema-ref-no-deref", "json-schema-2020-12-preservation",
+			"sep-2640-client-no-prefetch", "sep-2640-client-verify-digest", "sep-2640-client-verify-size",
+			"sep-2640-client-verify-frontmatter");
 
 	private ModernConformanceClient() {
 	}
@@ -67,6 +75,10 @@ public final class ModernConformanceClient {
 				case "http-invalid-tool-headers" -> invalidToolHeaders(client);
 				case "json-schema-ref-no-deref" -> client.listTools().list();
 				case "json-schema-2020-12-preservation" -> schemaPreservation(client);
+				case "sep-2640-client-no-prefetch" -> client.skills().list();
+				case "sep-2640-client-verify-digest" -> loadSkills(client, Reason.DIGEST);
+				case "sep-2640-client-verify-size" -> loadSkills(client, Reason.SIZE);
+				case "sep-2640-client-verify-frontmatter" -> loadSkills(client, Reason.FRONTMATTER);
 				default -> {
 					System.err.println("Unknown scenario: " + scenario);
 					System.err.println("Scenarios: " + String.join(", ", SCENARIOS));
@@ -86,7 +98,51 @@ public final class ModernConformanceClient {
 		return McpClient.sync(HttpClientMcpTransport.builder(serverUrl).build())
 			.clientInfo(Implementation.builder("modern-conformance-client", "1.0.0").build())
 			.formElicitation(ModernConformanceClient::acceptWithDefaults)
+			.skillFrontmatterParser(ModernConformanceClient::frontmatter)
 			.build();
+	}
+
+	/**
+	 * Parses the frontmatter of a {@code SKILL.md}: the lines between the opening
+	 * {@code ---} on the first line and the next {@code ---}, each a {@code key: value}
+	 * pair whose value is a scalar, read as a string with one pair of quotes removed.
+	 * This is the smallest parser for the frontmatter of the conformance scenarios, not a
+	 * YAML parser: it fails on anything else (nested values, lists, a block scalar, a
+	 * line that is not a pair, a repeated key), which the client then refuses as a
+	 * frontmatter mismatch. A host should use a real YAML parser.
+	 */
+	static Map<String, Object> frontmatter(String markdown) {
+		List<String> lines = markdown.lines().toList();
+		if (lines.isEmpty() || !lines.get(0).stripTrailing().equals("---")) {
+			throw new IllegalArgumentException("The document doesn't start with a frontmatter block");
+		}
+		Map<String, Object> fields = new LinkedHashMap<>();
+		for (String line : lines.subList(1, lines.size())) {
+			if (line.stripTrailing().equals("---")) {
+				return fields;
+			}
+			if (line.isBlank()) {
+				continue;
+			}
+			int colon = line.indexOf(':');
+			if (colon <= 0 || Character.isWhitespace(line.charAt(0)) || line.charAt(0) == '#') {
+				throw new IllegalArgumentException("Not a key: value line of the frontmatter: " + line);
+			}
+			String key = line.substring(0, colon).strip();
+			String value = line.substring(colon + 1).strip();
+			if (value.isEmpty() || value.startsWith("|") || value.startsWith(">") || value.startsWith("[")
+					|| value.startsWith("{")) {
+				throw new IllegalArgumentException("The value of '" + key + "' is not a scalar this parser reads");
+			}
+			if (value.length() >= 2 && (value.charAt(0) == '"' || value.charAt(0) == '\'')
+					&& value.charAt(value.length() - 1) == value.charAt(0)) {
+				value = value.substring(1, value.length() - 1);
+			}
+			if (fields.put(key, value) != null) {
+				throw new IllegalArgumentException("The key '" + key + "' is repeated in the frontmatter");
+			}
+		}
+		throw new IllegalArgumentException("The frontmatter block is not closed");
 	}
 
 	/**
@@ -191,6 +247,48 @@ public final class ModernConformanceClient {
 			.findFirst()
 			.orElseThrow(() -> new IllegalStateException("json_schema_2020_12_tool isn't listed"));
 		client.tool("json_schema_echo").arguments(Map.of("schema", focal.inputSchema())).call();
+	}
+
+	/**
+	 * Lists the skills and loads each one: its {@code SKILL.md} first, then its
+	 * supporting files. The client verifies every file against the manifest of its skill
+	 * and fails the read of one that doesn't match, which ends the load: the server of
+	 * the verification scenarios tampers with {@code SKILL.md}, and the suite checks that
+	 * the client doesn't go on to the supporting files.
+	 * <p>
+	 * The suite doesn't look at the exit code, so the scenario checks the reason itself:
+	 * only a rejection for {@code expected} ends it successfully. Any other exception, a
+	 * rejection for another reason included, and a load that rejects nothing, fail it.
+	 * <p>
+	 * The client compares the frontmatter of {@code SKILL.md} with the listed one, with
+	 * the parser {@link #frontmatter(String)}; {@code sep-2640-client-verify-frontmatter}
+	 * expects {@link Reason#FRONTMATTER}. The digest and the size of that file are
+	 * honest, so only the frontmatter can fail.
+	 * @param expected the reason for which the client must reject a file
+	 */
+	private static void loadSkills(McpSyncClient client, Reason expected) {
+		try {
+			for (Skill skill : client.skills().list().skills()) {
+				client.skillFile(skill, skill.uri()).read();
+				if (skill.resources() instanceof SkillResources.Files files) {
+					for (SkillResource file : files.entries()) {
+						// by canonical key: the same file may be spelled in another way
+						if (!SkillUris.uriKey(file.uri()).equals(SkillUris.uriKey(skill.uri()))) {
+							client.skillFile(skill, file.uri()).read();
+						}
+					}
+				}
+			}
+		}
+		catch (McpSkillVerificationException ex) {
+			if (ex.reason() != expected) {
+				throw new IllegalStateException(
+						"The client rejected " + ex.uri() + " for " + ex.reason() + ", not for " + expected, ex);
+			}
+			System.out.println("Rejected " + ex.uri() + " for " + ex.reason() + ": " + ex.getMessage());
+			return;
+		}
+		throw new IllegalStateException("The client rejected no file, though one was tampered with");
 	}
 
 	/**

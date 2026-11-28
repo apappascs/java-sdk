@@ -7,6 +7,7 @@ package io.modelcontextprotocol.modern.client;
 import java.util.Map;
 import java.util.function.Function;
 
+import io.modelcontextprotocol.json.McpJsonMapper;
 import io.modelcontextprotocol.modern.McpSchema;
 import io.modelcontextprotocol.modern.McpSchema.CallToolResult;
 import io.modelcontextprotocol.modern.McpSchema.ClientCapabilities;
@@ -37,6 +38,10 @@ final class ClientRequestFactory {
 		this.catalog = catalog;
 		this.maxInputRounds = maxInputRounds;
 		this.maxListPages = maxListPages;
+	}
+
+	McpJsonMapper jsonMapper() {
+		return this.sender.jsonMapper();
 	}
 
 	/**

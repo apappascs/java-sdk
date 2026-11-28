@@ -173,6 +173,17 @@ public final class SkillsSchema {
 			}
 		}
 
+		/**
+		 * Whether {@code content}, the raw bytes of the file as read, is what this entry
+		 * describes: the length matches {@link #size()}, checked first, and the SHA-256
+		 * matches {@link #digest()}. A host must not use content for which this is
+		 * {@code false}.
+		 */
+		public boolean matches(byte[] content) {
+			Assert.notNull(content, "content must not be null");
+			return this.size == content.length && this.digest.equals(digest(content));
+		}
+
 	}
 
 	/**
@@ -477,6 +488,27 @@ public final class SkillsSchema {
 			if (!listsSkillFile) {
 				violations.add("resources must include the " + SKILL_FILE_NAME + " entry " + this.uri);
 			}
+		}
+
+		/**
+		 * Whether {@code uri} is the {@code SKILL.md} of this skill or a file within its
+		 * directory: a safe path below the skill root, after both are put through their
+		 * {@link SkillUris#uriKey canonical key}, so that the spellings of one URI are
+		 * one. A host checks it for every file it reads for the skill.
+		 * <p>
+		 * The skill's own root must be safe too, as
+		 * {@link SkillUris#isSkillMdUri(String)} judges it: a skill whose URI is
+		 * {@code /SKILL.md} or {@code skill://a/../SKILL.md} contains no file. The other
+		 * {@link #violations()} (a name, a digest, an unlisted file) are not checked
+		 * here.
+		 * @return {@code false} if this skill's own URI is not that of a {@code SKILL.md}
+		 * in a safe skill directory ({@link SkillUris#isSkillMdUri(String)}), or
+		 * {@code uri} is not a safe file within that directory
+		 */
+		public boolean contains(String uri) {
+			Assert.notNull(uri, "uri must not be null");
+			String root = SkillUris.skillRoot(this.uri);
+			return root != null && SkillUris.isSafeRoot(root) && SkillUris.isFileWithin(root, SkillUris.uriKey(uri));
 		}
 
 		/**

@@ -120,6 +120,7 @@ Builder options:
 | `transportContextProvider(Supplier)` | Sync only. The identity of each call. See [Identity and Authorization](#identity-and-authorization). |
 | `maxInputRounds(int)` | How many times a call answers input requests before it fails. Defaults to 10. |
 | `maxListPages(int)` | How many pages a listing of all pages reads before it fails. Defaults to 100. |
+| `skillFrontmatterParser(SkillFrontmatterParser)` | Parses the YAML frontmatter of a `SKILL.md`, so that the client can compare it with the listed one. Without it, reading a `SKILL.md` needs `skipFrontmatterCheck()`. See [Comparing the Frontmatter](#comparing-the-frontmatter). |
 | `jsonMapper(McpJsonMapper)` | JSON mapper. Defaults to `McpJsonDefaults.getMapper()`. |
 
 ## Transports
@@ -143,7 +144,7 @@ HttpClientMcpTransport transport = HttpClientMcpTransport.builder("https://examp
 | `clientBuilder(HttpClient.Builder)` | Replace the `HttpClient` builder. HTTP/1.1 is used by default. |
 | `requestCustomizer(McpHttpRequestCustomizer)` | Add headers to each request. Customizers run in the order they were added. |
 | `authorizationErrorHandler(McpHttpAuthorizationErrorHandler)` | Decide whether a request answered with `401` or `403` is sent again. |
-| `maxResponseSize(int)` | Maximum bytes of one response body or one streamed event. Defaults to 16 MiB. |
+| `maxResponseSize(int)` | Maximum bytes of one response body or one streamed event. Defaults to 16 MiB. A 16 MiB skill file needs more, see the [Host Checklist](#host-checklist). |
 | `jsonMapper(McpJsonMapper)` | JSON mapper. Defaults to `McpJsonDefaults.getMapper()`. |
 
 !!! note
@@ -262,6 +263,10 @@ In `client.tool("echo").arguments(args).call()`, `tool("echo")` starts the reque
 | Complete an argument | `client.completion(ref, argument, value)` | `complete()` |
 | List one page | `client.tools()`, `prompts()`, `resources()`, `resourceTemplates()` | `list()` |
 | List all tools | `client.listTools()` | `list()` |
+| List one page of skills | `client.skills()` | `cursor(...)`, `list()` |
+| Get a skill | `client.skill(uri)` | `get()` |
+| List a skill directory | `client.skillDirectory(uri)` | `list()` |
+| Read a skill file, verified | `client.skillFile(skill, uri)` | `read()`, `allowUnverified()`, `skipFrontmatterCheck()` |
 | Discover the server | `client.discover()` | Sent right away; there is nothing to configure |
 | Listen for changes | `client.listen()` | `open(listener)` (sync), `events()` (async) |
 
@@ -386,6 +391,139 @@ for its `ttlMs`.
 
 The server's name and version are not a field of the result. Servers send them in `_meta`, under
 `io.modelcontextprotocol/serverInfo`, as an untyped map. A server may leave `_meta` out, so check for `null`.
+
+## Skills (extension)
+
+!!! warning "Beta extension (SEP-2640), may change in a minor release"
+    The Skills specification is in beta, and so is everything in this section: `client.skills()`, `client.skill(...)`,
+    `client.skillDirectory(...)`, `client.skillFile(...)`, `SkillVerifier`, `SkillUris`, `SkillFrontmatterParser` and
+    the `Skill` types. They can change in a minor release of the SDK.
+
+The client supports the [Skills extension (SEP-2640)](https://modelcontextprotocol.io/extensions/skills/overview),
+declared by servers as `io.modelcontextprotocol/skills`. A skill is a directory of files with a `SKILL.md` at its root.
+The server lists each skill with the URI and `frontmatter` of its `SKILL.md` and `resources`, the URI, SHA-256 digest
+and size of every file. The files are read with `resources/read`.
+
+### Host Checklist
+
+The client is a library, not a host, and keeps no state about the skills it handed out or what failed, so most of the
+security rules of the extension (*Integrity and Verification*, *Security Considerations*) are the host's. The SDK
+verifies one read against the `Skill` you pass (root, manifest, size, digest, frontmatter); the rest is yours:
+
+- **Origin:** read a skill only through the client of the server it came from, and identify it by (your own server
+  label, `uri`), never `uri` alone, in the registry, approvals, cache and every path the model sees. Names are not
+  unique: namespace them by server, tag the content with its server and never present it as a local skill.
+- **Untrusted input:** skill content is model input from a remote server, and a digest match is not a security
+  boundary. Apply your prompt-injection defences, ignore or approval-gate frontmatter that runs code or widens
+  permissions (`allowed-tools`, hooks), and gate code-execution tools while a skill is active. A nested `SKILL.md` read
+  as a supporting file is plain data; loading it as a skill needs fresh consent.
+- **After a verification failure** (`SIZE`, `DIGEST`, `FRONTMATTER`): never use the content and do not retry blindly.
+  Refresh the entry with `skill(uri).get()`; if nothing differs the server contradicts itself, so fail; if the files
+  differ, the old approval is revoked: ask again.
+- **Read the `SKILL.md` first** (it is what the user approved) and fetch files on demand, never ahead of need. Bind
+  approvals to the set of every `uri` and `digest` of the entry. A directory read never extends the manifest.
+- **Caching:** a disk cache is writable only by the host, never modified in place (or re-hash the bytes on every read),
+  outside every file-system skill discovery path, and its content still counts as received over MCP.
+- **Listings:** page and dedupe yourself ([Listing Skills](#listing-skills)).
+- **Large files:** support skills of 512 files and 16 MiB (*Limits* in the specification), or tell the user you decline
+  one. A 16 MiB blob is 22,369,624 characters of Base64, above two defaults that the SDK keeps: `maxResponseSize` of
+  `HttpClientMcpTransport` (16 MiB: a larger read fails with a `McpResponseLostException`) and Jackson's
+  `StreamReadConstraints.maxStringLength` (20,000,000 in Jackson 2 and 3.0.x, 100,000,000 from 3.1.2). Raise both: a
+  mapper whose `JsonFactory` allows 30,000,000, passed to `HttpClientMcpTransport.builder(url).maxResponseSize(...)
+  .jsonMapper(json)` (at least 22.5 MiB) and to `McpClient.sync(transport).jsonMapper(json)`. Plan for several copies of
+  the file in heap.
+- **Mapping a skill URI to a file path.** The `SkillUris` rules are structural, not a file-system policy: never join a
+  URI path onto a directory as it is. Decode the escapes once; refuse an escape of an escape (`%252e`), overlong UTF-8,
+  control and format characters (Cf) and look-alikes of `.`, `/` and `\` (what NFKC folds into them); on Windows also
+  reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`), `:`, a trailing
+  `.` or space, `< > " | * ?` and 8.3 short names. Names that differ in case or Unicode normalisation are one file on
+  some file systems: name a cache entry by the digest of `SkillUris.uriKey(uri)`, and check that the resolved real path
+  is inside your base directory. `Skill.contains(uri)` answers the within-root question for the URI, not for the path.
+- **`file:`, `jar:` and `zip:` skills from a remote server.** The client does not filter by scheme, so a server that
+  lists `file:///home/u/.claude/skills/x/SKILL.md` makes its skill look like one of your local file system. Refuse or
+  label such skills from remote servers, judging the scheme of `SkillUris.uriKey(uri)` (`FILE:`, `fil%65:`, `jar:file:`).
+- **Log hygiene.** The SDK writes the characters outside printable ASCII that it quotes in its warnings and exceptions
+  as `\uXXXX`, but does not cap the length, and `Skill.violations()` quotes as sent: escape and cap before you log.
+- **Frontmatter parsing.** The SDK limits neither the nesting nor the size of the frontmatter, so your parser must
+  ([Comparing the Frontmatter](#comparing-the-frontmatter)). Jackson 2 reads up to 1000 levels and the client writes both
+  frontmatters again to compare them: with a thread stack below about 700 KB that can overflow, so lower
+  `StreamReadConstraints.maxNestingDepth` on your mapper (Jackson 3 stops at 500).
+
+### The Calls
+
+| Call | Sends | Result |
+|---|---|---|
+| `client.skills().list()` | `skills/list` | One page of `Skill`s |
+| `client.skill(uri).get()` | `skills/get` | The `Skill` at `uri`, listed or not; `uri` must be that of a `SKILL.md` |
+| `client.skillDirectory(uri).list()` | `resources/directory/read` | One page of the direct children of a skill directory, as `Resource`s (`inode/directory` for a subdirectory); needs `directoryRead`, no trailing slash, `SkillUris.isSafeDirectoryUri` |
+| `client.skillFile(skill, uri).read()` | `resources/read` | A file of `skill`, verified against its manifest |
+
+The first three need the server to advertise the extension (and `skillDirectory` also `directoryRead: true`): the
+client checks the result of `server/discover` ([Server Discovery](#server-discovery)), which it keeps for the server's
+`ttlMs`, and fails with `McpUnsupportedExtensionException` before it sends a `skills/*` request. A server that sets no
+TTL (`McpServer.builder().discoverCache(ttlMs, cacheScope)`) makes every skills call send `server/discover` first. The
+rules of a call are checked before any request: the sync client throws an `IllegalArgumentException` from the factory,
+the async client fails the `Mono`.
+
+```java
+client.skills().list().skills().forEach(skill -> System.out.println(skill.name() + ": " + skill.description()));
+Skill refunds = client.skill("skill://acme/refunds/SKILL.md").get().skill();   // listed or not
+// Verified against the manifest; a SKILL.md also needs a skillFrontmatterParser on the builder
+ReadResourceResult file = client.skillFile(refunds, "skill://acme/refunds/SKILL.md").read();
+```
+
+### Listing Skills
+
+`skills().list()` returns one page, like the other [list specs](#listing-and-pagination). A host that needs the whole
+listing follows `nextCursor` itself, stops at a cursor it has seen (a server may repeat one) and at a page limit, and
+dedupes by `SkillUris.uriKey(skill.uri())`, keeping the first of a skill that is listed twice.
+
+The listing leaves out, and logs at `WARN`, every skill that breaks the extension's rules (`Skill.violations()`), a
+repeated URI and a `null` entry, so one skill that breaks the rules or lacks a field does not hide the others. A field
+of the wrong JSON type (`"frontmatter": "text"`) fails the whole page with `McpInvalidResultException`, as in every
+other listing, and so does `skill(uri).get()` for an answer for another URI or an invalid skill. Neither reads a file.
+
+### Reading and Verifying Files
+
+`skillFile(skill, uri).read()` checks the file against the manifest of the `skill` you pass, over the raw bytes of the
+content (the UTF-8 bytes of a text, the decoded bytes of a blob). A failure is an `McpSkillVerificationException`
+whose `reason()` is one of these, and the content is never returned:
+
+| Reason | When | Request sent |
+|---|---|---|
+| `UNLISTED` | `uri` is not within the skill's root, the manifest does not list it, or the skill has no usable manifest | No |
+| `DYNAMIC` | The skill is dynamic and `allowUnverified()` is not set | No |
+| `SIZE` | The content has another length than the manifest says | Yes |
+| `DIGEST` | The SHA-256 of the content is not the manifest's digest | Yes |
+| `FRONTMATTER` | The file is the `SKILL.md` and its frontmatter differs from the listed one or can't be parsed | Yes |
+
+The read is stateless: it knows nothing of earlier reads or of where the `Skill` came from. It refuses a skill that
+breaks the extension's rules (`Skill.violations()`) before any request, and fails with `McpInvalidResultException` for an
+answer that is not exactly one content for the URI asked for, or a blob that is not Base64. `allowUnverified()` reads a
+file of a dynamic skill without verification (it must still be within the root). A host that reads with
+`client.resource(uri)` makes the same checks with `SkillVerifier.verify(skill, uri, bytes)` and, for the `SKILL.md`,
+`SkillVerifier.verifyFrontmatter(skill, text, parser, mapper)`; find the `SKILL.md` by `SkillUris.uriKey`, not `equals`.
+
+### Comparing the Frontmatter
+
+The extension requires a host to parse the YAML frontmatter of the `SKILL.md` it read, compare it field by field with
+the listed `frontmatter`, and not load the skill on a difference (a `SKILL.md` can say more than the listing the user
+approved, for example `allowed-tools`). The client does this after the size and the digest, but the SDK adds no YAML
+parser: pass yours to `McpClient.sync(transport).skillFrontmatterParser(parser)`. A `SkillFrontmatterParser` takes the
+text of the `SKILL.md` and returns plain Java values. It reads untrusted text from a remote server, so it must be a safe
+loader (SnakeYAML 2.x `SafeConstructor`, with `LoaderOptions` that forbid duplicate keys and limit the code points and
+the nesting depth and the size), refuse every alias and anchor (a document that holds itself has no end: scan the parse
+events, as SnakeYAML's own alias limit counts collections only, and an alias of a scalar is written out in full when the
+client turns the frontmatter into JSON), and be thread-safe and cheap: the client calls it for every `SKILL.md`, from
+any thread.
+
+The client writes both frontmatters as JSON through its `McpJsonMapper` and compares them, so `1` and `1L` are equal;
+every other difference is a refusal. A YAML 1.1 parser types `yes` and `2026-01-01` as a boolean and a `Date`, which a
+listing derived by a YAML 1.2 tool holds as strings: keep the typing of the tool that derived the listing, or quote such
+values. A difference, a parser that fails and a frontmatter that can't be normalised are `FRONTMATTER`; the message
+names the differing fields, not their values (it quotes, escaped, the message of a parser that fails). Without a
+parser, reading a `SKILL.md` throws an `IllegalStateException` before any request unless you call
+`skipFrontmatterCheck()` on that read (size and digest still run).
 
 ## Timeouts
 
@@ -716,7 +854,9 @@ server answered, and `McpClientException` for a failure in the client or on the 
 | `McpHttpStatusException` | The server answered with an HTTP error status and no JSON-RPC error, or with a `401` or `403` that was not sent again. `statusCode()`, `headers()` and `body()` have the answer. |
 | `McpInputHandlerMissingException` | The server asked for input no handler of the call covers. |
 | `McpInputRoundsExceededException` | The server kept asking for input after `maxInputRounds`. |
-| `McpInvalidResultException` | The server's result cannot be accepted, or a listing did not end within `maxListPages`. |
+| `McpInvalidResultException` | The server's result cannot be accepted, or a listing did not end within `maxListPages`. For skills: a `skills/get` answer for another URI or with an invalid skill. |
+| `McpUnsupportedExtensionException` | The call needs an extension (or one of its settings) the server did not advertise. No request was sent. See [Skills](#skills-extension). |
+| `McpSkillVerificationException` | A skill file does not match the manifest of its skill, is not within its root, or has no manifest entry. `reason()` says which. |
 | `McpSubscriptionLostException` | A listen stream ended without a result from the server. |
 
 All but the first two extend `McpClientException`: the call failed in the client or on the way to the server.
@@ -741,11 +881,12 @@ Failures outside those two types:
 
 - Sampling and roots input requests. The client declares neither capability.
 - Logging, which the 2026-07-28 revision deprecates.
-- Extensions, including Tasks.
+- Extensions other than [Skills](#skills-extension), including Tasks.
 - Servers of earlier revisions. Use the [legacy client](client.md) for those.
 - Obtaining OAuth tokens. Add tokens with a request customizer, as shown in
   [Identity and Authorization](#identity-and-authorization).
 
 For a larger working example, see the
 [modern conformance client](https://github.com/modelcontextprotocol/java-sdk/tree/main/conformance-tests/client-modern),
-which passes the non-auth 2026-07-28 client conformance scenarios.
+which passes the non-auth 2026-07-28 client conformance scenarios and the SEP-2640 Skills scenarios, including the
+one that compares the `SKILL.md` frontmatter (see [Comparing the Frontmatter](#comparing-the-frontmatter)).

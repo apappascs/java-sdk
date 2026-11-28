@@ -10,7 +10,7 @@ Last validated: **2026-10-02** against conformance suite
 
 **Modern Server Tests (2026-07-28 requirements):** 37/37 required scenarios passed (`server-servlet-modern`)
 **Modern Client Tests (2026-07-28):** 8/8 non-auth client scenarios passed, 62/62 checks (`client-modern`)
-**Modern Skills scenarios (SEP-2640):** server 32/32, 6/6 and 7/7 checks
+**Modern Skills scenarios (SEP-2640):** server 32/32, 6/6 and 7/7 checks, client 4/4 scenarios, 1/1 check each
 **Server Tests (active suite):** 73/73 checks passed (31 scenarios, 100%)
 **Server Tests (SEP-1613 `json-schema-2020-12`):** 5/5 checks passed (SEP-2106 checks skipped — post-2025-11-25 spec additions)
 **Client Tests:** 3/4 scenarios passed; `sse-retry` fails (tracked in `conformance-baseline.yml`)
@@ -50,7 +50,14 @@ in the anchor release (`0.2.0-alpha.10`) as `not_scored`. Pending scenarios are 
 
 Run by name on **2026-11-27** with `0.2.0-alpha.12`; they are not part of the `--requirements 2026-07-28` set, so the
 CI job runs them in an extra step. Server (`server-servlet-modern`): `sep-2640-skills-enumeration` 32/32 checks,
-`sep-2640-skills-manifest` 6/6, `sep-2640-skills-directory` 7/7.
+`sep-2640-skills-manifest` 6/6, `sep-2640-skills-directory` 7/7. Client (`client-modern`, run without `--spec-version`,
+which makes the suite skip extension scenarios): `sep-2640-client-no-prefetch`, `-verify-digest`, `-verify-size` and
+`-verify-frontmatter` pass, 1/1 check each.
+
+The client scenarios run through `client-modern/conformance-client.sh`. CI fails unless the suite and the client both
+exit 0 and every check of the run's `checks.json` is `SUCCESS`: the suite ignores the client's exit code for the verify
+scenarios and reports a client that never lists skills as `SKIPPED` while it prints `OVERALL: PASSED`. The suite cannot
+see the reason of a rejection; the client's own check of the reason covers that.
 
 ## Modern Client Test Results (2026-07-28)
 

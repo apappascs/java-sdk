@@ -7,11 +7,15 @@ package io.modelcontextprotocol.modern;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import io.modelcontextprotocol.json.McpJsonDefaults;
+import io.modelcontextprotocol.json.McpJsonMapper;
 import io.modelcontextprotocol.modern.SkillsSchema.Skill;
 import io.modelcontextprotocol.modern.SkillsSchema.SkillResource;
 import io.modelcontextprotocol.modern.SkillsSchema.SkillResources;
@@ -159,6 +163,37 @@ public final class SkillsTestFixtures {
 			.filter(event -> event.getLevel() == Level.WARN)
 			.map(ILoggingEvent::getFormattedMessage)
 			.toList();
+	}
+
+	/**
+	 * A mapper that omits {@code null} values of properties and of map entries, built by
+	 * reflection because these tests compile against either Jackson.
+	 */
+	public static McpJsonMapper nonNullMapper() {
+		JsonInclude.Value nonNull = JsonInclude.Value.construct(JsonInclude.Include.NON_NULL,
+				JsonInclude.Include.NON_NULL);
+		try {
+			if (McpJsonDefaults.getMapper().getClass().getName().contains("jackson2")) {
+				Class<?> mapperType = Class.forName("com.fasterxml.jackson.databind.ObjectMapper");
+				Object mapper = mapperType.getConstructor().newInstance();
+				mapperType.getMethod("setDefaultPropertyInclusion", JsonInclude.Value.class).invoke(mapper, nonNull);
+				return (McpJsonMapper) Class.forName("io.modelcontextprotocol.json.jackson2.JacksonMcpJsonMapper")
+					.getConstructor(mapperType)
+					.newInstance(mapper);
+			}
+			Class<?> jsonMapper = Class.forName("tools.jackson.databind.json.JsonMapper");
+			Object builder = jsonMapper.getMethod("builder").invoke(null);
+			builder.getClass()
+				.getMethod("changeDefaultPropertyInclusion", UnaryOperator.class)
+				.invoke(builder, (UnaryOperator<JsonInclude.Value>) current -> nonNull);
+			Object mapper = builder.getClass().getMethod("build").invoke(builder);
+			return (McpJsonMapper) Class.forName("io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper")
+				.getConstructor(jsonMapper)
+				.newInstance(mapper);
+		}
+		catch (ReflectiveOperationException ex) {
+			throw new IllegalStateException(ex);
+		}
 	}
 
 }
