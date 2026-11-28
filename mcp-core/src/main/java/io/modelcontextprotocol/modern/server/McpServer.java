@@ -546,7 +546,11 @@ public final class McpServer implements McpRequestManager {
 				// resources/updated is only ever delivered over subscriptions/listen.
 				capabilitiesBuilder.resourcesSubscribe(false, false);
 			}
-			allFeatures.add(new DiscoverFeature(this.supportedVersions, capabilitiesBuilder.build(), this.instructions,
+			ServerCapabilities capabilities = capabilitiesBuilder.build();
+			for (McpFeature feature : allFeatures) {
+				feature.validate(capabilities);
+			}
+			allFeatures.add(new DiscoverFeature(this.supportedVersions, capabilities, this.instructions,
 					this.discoverTtlMs, this.discoverCacheScope));
 
 			Map<String, McpFeature> byMethod = new HashMap<>();

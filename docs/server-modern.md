@@ -906,6 +906,20 @@ class EchoFeature implements McpFeature {
 }
 ```
 
+A feature that depends on the rest of the server can check it in `validate(ServerCapabilities)`. `build()` calls it
+once on every feature, after all of them have contributed their capabilities, so it sees the complete result
+whatever the registration order; throw an `IllegalStateException` that names the fix to reject the
+configuration, as a feature that needs the `resources` capability does:
+
+```java
+@Override
+public void validate(ServerCapabilities capabilities) {
+    if (capabilities.resources() == null) {
+        throw new IllegalStateException("example/echo needs a ResourcesFeature: register ResourcesFeature.ofSync(...)");
+    }
+}
+```
+
 Each method may be served by one feature only; `build()` fails on duplicates. `server/discover` and
 `subscriptions/listen` are provided by the server. A result must have a non-empty `resultType`; one without is
 answered with an internal error.

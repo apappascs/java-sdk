@@ -4,12 +4,14 @@
 
 package io.modelcontextprotocol.modern.server;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 import io.modelcontextprotocol.modern.JsonRpc.JSONRPCNotification;
 import io.modelcontextprotocol.modern.JsonRpc.JSONRPCRequest;
@@ -24,6 +26,10 @@ import io.modelcontextprotocol.modern.McpSchema.MetaKeys;
 import io.modelcontextprotocol.modern.McpSchema.Result;
 import io.modelcontextprotocol.modern.McpSchema.ServerCapabilities;
 import io.modelcontextprotocol.modern.McpSchema.TextContent;
+import io.modelcontextprotocol.modern.server.feature.McpAsyncResource;
+import io.modelcontextprotocol.modern.server.feature.McpAsyncResourceRepository;
+import io.modelcontextprotocol.modern.server.feature.ResourcesFeature;
+import io.modelcontextprotocol.modern.server.feature.ResourcesPage;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
@@ -425,6 +431,79 @@ class McpServerTests {
 
 		assertThatThrownBy(builder::build).isInstanceOf(IllegalStateException.class)
 			.hasMessageContaining("server/discover");
+	}
+
+	// ---------------------------
+	// McpFeature.validate
+	// ---------------------------
+
+	/** A feature that hands the capabilities of the build to {@code validate}. */
+	private static McpFeature validating(Set<String> completionRefTypes, Consumer<ServerCapabilities> validate) {
+		return new McpFeature() {
+			@Override
+			public Set<String> methods() {
+				return Set.of();
+			}
+
+			@Override
+			public Mono<? extends McpAsyncResponse<? extends Result>> handle(McpRequestContext ctx, Object params) {
+				return Mono.empty();
+			}
+
+			@Override
+			public Set<String> completionRefTypes() {
+				return completionRefTypes;
+			}
+
+			@Override
+			public void validate(ServerCapabilities capabilities) {
+				validate.accept(capabilities);
+			}
+		};
+	}
+
+	private static McpFeature resources() {
+		return ResourcesFeature.ofAsync(new McpAsyncResourceRepository() {
+			@Override
+			public Mono<ResourcesPage> list(McpRequestContext ctx, String cursor) {
+				return Mono.just(ResourcesPage.of(List.of()));
+			}
+
+			@Override
+			public Mono<McpAsyncResource> find(McpRequestContext ctx, String uri) {
+				return Mono.empty();
+			}
+		});
+	}
+
+	// once, with the capabilities of the whole build: what features registered after it
+	// contribute
+	@Test
+	void buildCallsValidateOnceWithWhatLaterFeaturesContribute() {
+		List<ServerCapabilities> seen = new ArrayList<>();
+
+		baseBuilder().feature(validating(Set.of(), seen::add)).feature(resources()).build();
+
+		assertThat(seen).singleElement().satisfies(capabilities -> assertThat(capabilities.resources()).isNotNull());
+	}
+
+	@Test
+	void validateSeesTheCapabilitiesTheServerAddsItself() {
+		List<ServerCapabilities> seen = new ArrayList<>();
+
+		baseBuilder().feature(validating(Set.of("ref/prompt"), seen::add)).build();
+
+		assertThat(seen).singleElement().satisfies(capabilities -> assertThat(capabilities.completions()).isNotNull());
+	}
+
+	@Test
+	void validateRejectingTheConfigurationFailsBuild() {
+		McpServer.Builder builder = baseBuilder().feature(validating(Set.of(), capabilities -> {
+			throw new IllegalStateException("not this configuration");
+		}));
+
+		assertThatThrownBy(builder::build).isInstanceOf(IllegalStateException.class)
+			.hasMessage("not this configuration");
 	}
 
 	private static void assertError(McpTransportResponse response, int code) {

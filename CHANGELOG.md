@@ -30,6 +30,9 @@ Versioning follows [Semantic Versioning](https://semver.org/); see
   progress, `subscriptions/listen`, `server/discover` and SEP-2243 `Mcp-Param` headers. Sampling, roots and
   logging are not supported. The API may change in minor releases until 3.0. See
   [MCP Client (2026-07-28)](docs/client-modern.md).
+- Add `McpFeature.validate(ServerCapabilities)` to the 2026-07-28 server. `build()` calls it once on every
+  feature, after all of them have contributed their capabilities, so a feature can reject a configuration that lacks a
+  capability it needs. See [Custom Features](docs/server-modern.md#custom-features).
 - Add `McpTransportContext.putAll(Map)`, returning a context that combines an
   existing context with additional entries, which take precedence.
 - `McpTransportContext` no longer compares contexts by their contents in

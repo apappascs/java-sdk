@@ -42,6 +42,20 @@ public interface McpFeature {
 	}
 
 	/**
+	 * Check the configuration this feature is part of. {@code build()} calls it once on
+	 * each registered feature, and on those the server adds for completions and
+	 * subscriptions, after all of them have contributed their {@link #capabilities}. It
+	 * is passed the capabilities the server will advertise, whatever the order the
+	 * features were registered in. The feature that serves {@code server/discover} is
+	 * added afterwards and is not asked. Throw an {@link IllegalStateException} naming
+	 * the fix to reject the configuration, such as an extension that needs a capability
+	 * it does not provide itself. Default: accept.
+	 * @param capabilities the fully assembled capabilities of the server
+	 */
+	default void validate(ServerCapabilities capabilities) {
+	}
+
+	/**
 	 * The methods that support multi round-trip requests: they may answer with an
 	 * {@link InputRequired} result, within the input requests it allows, and accept its
 	 * {@code requestState} on retry. Default: none.
